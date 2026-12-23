@@ -1,6 +1,10 @@
 """
-VLM-based online plan adapter
-===================
+VLM-based task adaptation
+=========================
+Adapts the learned PDDL problem and plan to the current workspace (Sec. III-E):
+the VLM receives the learned task description (domain, problem, plan), the
+current perception output (workspace image and object positions) and the PDDL
+templates, and returns the adapted problem and plan.
 """
 
 import base64
@@ -18,17 +22,20 @@ VLM_MODEL = "allenai/Molmo2-8B"
 HF_TOKEN = ""
 
 # --- Input / output paths --------------------------------------------------
-WORKSPACE_IMAGE = "workspace.jpg"   # current scene image
-DOMAIN_FILE     = "domain.pddl"     # offline task domain
-PROBLEM_FILE    = "problem.pddl"    # offline task problem
-OUTPUT_PLAN     = "plan.pddl"       
+WORKSPACE_IMAGE = "workspace.jpg"     # current scene image
+DOMAIN_FILE     = "domain.pddl"       # learned task domain
+PROBLEM_FILE    = "problem.pddl"      # learned task problem
+PLAN_FILE       = "plan.pddl"         # learned task plan
+TEMPLATES_DIR   = "pddl/templates"    # generic PDDL templates
+OUTPUT_PROBLEM  = "adapted_problem.pddl"
+OUTPUT_PLAN     = "adapted_plan.pddl"
 
-
+# Perception output: {label: (u, v)} pixel position of each object in the scene
 OBJECT_POSITIONS = {}
 
 # --- Inference parameters --------------------------------------------------
 HF_ROUTER_BASE_URL = "https://router.huggingface.co/v1"
-MAX_NEW_TOKENS     = 512
+MAX_NEW_TOKENS     = 2048
 TEMPERATURE        = 0.0
 
 
@@ -74,41 +81,42 @@ def format_object_positions(object_positions: dict) -> str:
 
 # Role / behaviour instructions for the VLM
 SYSTEM_INSTRUCTION = (
-    "You are a task-plan adaptation module for a robotic manipulator. "
-    "You receive a PDDL domain, a PDDL problem, an image of the current "
-    "workspace, and the pixel positions of the objects detected in the scene. "
-    "Your job is to produce the final grounded plan that achieves the problem "
-    "goal in the CURRENT scene. If an object is in a different position than "
-    "expected, or if extra objects appear, revise the action sequence "
-    "accordingly while respecting the domain actions and the problem goal."
+    "You are a task-adaptation module for a robotic manipulator. You receive the "
+    "learned task description (PDDL domain, problem and plan), the PDDL problem and "
+    "plan templates, an image of the current workspace, and the pixel positions of "
+    "the objects detected in it. Associate the symbolic objects and target locations "
+    "of the learned task with the corresponding entities in the current scene, then "
+    "adapt the problem and the plan so that their initial state and action arguments "
+    "are consistent with the observed scene. Preserve the task objective and the "
+    "action semantics; use only actions defined in the domain."
 )
 
 
 def build_adaptation_prompt(domain_text: str,
                             problem_text: str,
-                            object_positions: dict) -> str:
+                            plan_text: str,
+                            object_positions: dict,
+                            templates: dict) -> str:
     """
     Build the textual prompt for the VLM. The image is attached separately by
     the backend; this function only assembles the symbolic context and the
-    strict output-format requirements.
+    output format.
     """
     positions_block = format_object_positions(object_positions)
     return (
-        "Adapt the offline task plan to the current workspace shown in the image.\n\n"
-        "=== PDDL DOMAIN ===\n"
-        f"{domain_text.strip()}\n\n"
-        "=== PDDL PROBLEM ===\n"
-        f"{problem_text.strip()}\n\n"
+        "Adapt the learned task to the current workspace shown in the image.\n\n"
+        f"=== LEARNED PDDL DOMAIN ===\n{domain_text.strip()}\n\n"
+        f"=== LEARNED PDDL PROBLEM ===\n{problem_text.strip()}\n\n"
+        f"=== LEARNED PDDL PLAN ===\n{plan_text.strip()}\n\n"
+        f"=== PROBLEM TEMPLATE ===\n{templates['problem'].strip()}\n\n"
+        f"=== PLAN TEMPLATE ===\n{templates['plan'].strip()}\n\n"
         "=== DETECTED OBJECTS (pixel coordinates u, v) ===\n"
         f"{positions_block}\n\n"
-        "=== OUTPUT REQUIREMENTS ===\n"
-        "- Output ONLY the grounded plan: one action per line.\n"
-        "- Each line must have the form (action_name arg1 arg2 ...).\n"
-        "- Use ONLY action names defined in the domain.\n"
-        "- Use ONLY object and location names from the problem and the detected objects.\n"
-        "- Use lowercase names. Do not invent new predicates or arguments.\n"
-        "- Do NOT add comments, explanations, reasoning, numbering, or code fences.\n"
-        "- The action sequence must be ordered so that it achieves the goal in the current scene.\n"
+        "=== OUTPUT ===\n"
+        "Return the adapted problem and plan, each wrapped in the exact delimiters "
+        "below, with valid PDDL inside and nothing else between the tags:\n"
+        "<PROBLEM>\n(define (problem ...) (:domain ...) ...)\n</PROBLEM>\n"
+        "<PLANNER>\n(one grounded action per line, in execution order)\n</PLANNER>\n"
     )
 
 
@@ -187,7 +195,7 @@ def call_vlm_local(image_path: str, prompt: str, model: str) -> str:
     text = processor.apply_chat_template(messages, add_generation_prompt=True)
     inputs = processor(text=text, images=[image], return_tensors="pt").to(vlm.device)
 
-    print("  Generating adapted plan...")
+    print("  Generating adapted problem and plan...")
     with torch.no_grad():
         generated = vlm.generate(
             **inputs,
@@ -268,14 +276,42 @@ def validate_plan(actions: list, action_arity: dict) -> list:
 
 
 # ===========================================================================
-# Output
+# Response parsing and output
 # ===========================================================================
+
+_SECTION_RE = {
+    "problem": re.compile(r"<PROBLEM>\s*(.*?)\s*</PROBLEM>", re.DOTALL | re.IGNORECASE),
+    "planner": re.compile(r"<PLANNER>\s*(.*?)\s*</PLANNER>", re.DOTALL | re.IGNORECASE),
+}
+_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$", re.MULTILINE)
+
+
+def parse_sections(text: str) -> dict:
+    """Extract the <PROBLEM> and <PLANNER> sections from the VLM response."""
+    sections = {}
+    for name, pattern in _SECTION_RE.items():
+        match = pattern.search(text)
+        if match is None:
+            raise ValueError(
+                f"No <{name.upper()}> ... </{name.upper()}> section in the VLM "
+                f"output. Raw output:\n{text}"
+            )
+        sections[name] = _FENCE_RE.sub("", match.group(1)).strip()
+    return sections
+
+
+def load_templates(templates_dir: str) -> dict:
+    """Read the generic problem and plan templates."""
+    directory = Path(templates_dir)
+    return {name: (directory / f"{name}_template.pddl").read_text(encoding="utf-8")
+            for name in ("problem", "plan")}
+
 
 def write_plan(actions: list, output_path: str, model_name: str) -> None:
     """Write the grounded plan to *output_path* (parseable by pddl2rapid.py)."""
     header = [
-        "; plan.pddl - adapted grounded plan",
-        f"; generated by the VLM online plan adapter (model: {model_name})",
+        "; adapted grounded plan",
+        f"; generated by the VLM task adapter (model: {model_name})",
         "; one grounded action per line; consumed by pddl2rapid.py",
         "",
     ]
@@ -289,40 +325,53 @@ def write_plan(actions: list, output_path: str, model_name: str) -> None:
 # Top-level adapter
 # ===========================================================================
 
+def adapt_task(image_path: str,
+               object_positions: dict,
+               domain_text: str,
+               problem_text: str,
+               plan_text: str,
+               templates: dict) -> tuple:
+    """
+    Adapt the learned problem and plan to the scene in *image_path*.
+
+    Returns (adapted_problem_text, adapted_plan_actions). Plan actions that do
+    not match the domain signatures are reported as warnings.
+    """
+    prompt   = build_adaptation_prompt(domain_text, problem_text, plan_text,
+                                       object_positions, templates)
+    sections = parse_sections(generate_plan_text(image_path, prompt))
+
+    actions = extract_plan_actions(sections["planner"])
+    if not actions:
+        print("  [WARNING] No grounded actions in the adapted plan.")
+    for w in validate_plan(actions, parse_domain_action_arity(domain_text)):
+        print(f"  [WARNING] {w}")
+    return sections["problem"], actions
+
+
 def adapt_plan(image_path: str,
                object_positions: dict,
                domain_file: str,
                problem_file: str,
+               plan_file: str,
+               output_problem: str,
                output_plan: str) -> list:
     """
-    Run the full online plan adaptation and write the adapted plan.pddl.
+    Run the task adaptation from files and write the adapted problem and plan.
     Returns the list of grounded action strings.
     """
-    print("=== VLM Online Plan Adapter ===")
+    print("=== VLM Task Adapter ===")
     print(f"  Backend : {'local (transformers)' if USE_LOCAL_INFERENCE else 'HuggingFace API'}")
     print(f"  Model   : {VLM_MODEL}")
     print(f"  Image   : {image_path}")
-    print(f"  Domain  : {domain_file}")
-    print(f"  Problem : {problem_file}")
 
-    domain_text  = read_text(domain_file)
-    problem_text = read_text(problem_file)
-
-    prompt   = build_adaptation_prompt(domain_text, problem_text, object_positions)
-    raw_plan = generate_plan_text(image_path, prompt)
-
-    actions = extract_plan_actions(raw_plan)
-    if not actions:
-        print("  [WARNING] No grounded actions found in the VLM response.")
-        print("  --- raw VLM output ---")
-        print(raw_plan)
-        print("  ----------------------")
-
-    arity    = parse_domain_action_arity(domain_text)
-    warnings = validate_plan(actions, arity)
-    for w in warnings:
-        print(f"  [WARNING] {w}")
-
+    problem, actions = adapt_task(
+        image_path, object_positions,
+        read_text(domain_file), read_text(problem_file), read_text(plan_file),
+        load_templates(TEMPLATES_DIR),
+    )
+    Path(output_problem).write_text(problem + "\n", encoding="utf-8")
+    print(f"  Problem written to: {output_problem}")
     write_plan(actions, output_plan, VLM_MODEL)
     print("=== Done ===")
     return actions
@@ -334,6 +383,8 @@ def main() -> None:
         object_positions=OBJECT_POSITIONS,
         domain_file=DOMAIN_FILE,
         problem_file=PROBLEM_FILE,
+        plan_file=PLAN_FILE,
+        output_problem=OUTPUT_PROBLEM,
         output_plan=OUTPUT_PLAN,
     )
 

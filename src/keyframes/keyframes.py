@@ -1,7 +1,7 @@
 """
-extract_keyframes.py
-====================
-
+keyframes.py
+============
+Extract the selected keyframes from the demonstration video.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import List, Tuple
 
 import cv2
-import numpy as np
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -104,40 +103,6 @@ def _open_video(video_path: str) -> cv2.VideoCapture:
     return cap
 
 
-def _annotate(
-    frame:       np.ndarray,
-    frame_idx:   int,
-    timestamp:   float,
-    dom_object:  str,
-    probability: float,
-    rank:        int,
-) -> np.ndarray:
-
-    
-    out = frame.copy()
-    h, w = out.shape[:2]
-
-    # Semi-transparent dark banner at the bottom
-    banner_h = 60
-    overlay = out.copy()
-    cv2.rectangle(overlay, (0, h - banner_h), (w, h), (0, 0, 0), -1)
-    cv2.addWeighted(overlay, 0.55, out, 0.45, 0, out)
-
-    font       = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.55
-    thickness  = 1
-    color      = (255, 255, 255)
-    y0         = h - banner_h + 18
-
-    line1 = f"Keyframe #{rank}  |  frame {frame_idx}  |  t = {timestamp:.1f} ms"
-    line2 = f"Object: {dom_object}   S = {probability:.4f}"
-
-    cv2.putText(out, line1, (10, y0),          font, font_scale, color, thickness, cv2.LINE_AA)
-    cv2.putText(out, line2, (10, y0 + 22),     font, font_scale, (0, 220, 255), thickness, cv2.LINE_AA)
-
-    return out
-
-
 def extract_keyframes_to_files(
     video_path:  str,
     keyframes:   List[Tuple[int, float, str, float]],
@@ -145,7 +110,8 @@ def extract_keyframes_to_files(
     jpeg_quality: int = 95,
 ) -> List[str]:
     """
-    Save each keyframe as a JPEG file inside output_dir.
+    Save each keyframe, as it appears in the video, as a JPEG file inside
+    output_dir. The object label is carried by the file name.
 
     """
     out_dir = Path(output_dir)
@@ -170,16 +136,13 @@ def extract_keyframes_to_files(
             print(f"  [WARN] Could not read frame {frame_idx}; skipping.")
             continue
 
-        # Annotate the frame with metadata
-        annotated = _annotate(frame, frame_idx, timestamp, dom_object, probability, rank)
-
         # Build output filename (replace spaces in object name with underscores)
         safe_label = dom_object.replace(" ", "_")
         filename   = f"keyframe_{rank:03d}_frame{frame_idx:05d}_{safe_label}.jpg"
         filepath   = str(out_dir / filename)
 
         encode_params = [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
-        cv2.imwrite(filepath, annotated, encode_params)
+        cv2.imwrite(filepath, frame, encode_params)
         saved_paths.append(filepath)
 
         print(
@@ -236,8 +199,7 @@ def extract_keyframes_to_video(
             print(f"  [WARN] Could not read frame {frame_idx}; skipping.")
             continue
 
-        annotated = _annotate(frame, frame_idx, timestamp, dom_object, probability, rank)
-        writer.write(annotated)
+        writer.write(frame)
 
         print(
             f"  [{rank:3d}/{len(keyframes)}]  frame {frame_idx:5d}  "

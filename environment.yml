@@ -49,5 +49,12 @@ dependencies:
       - openai>=1.40
       - huggingface_hub>=0.30
 
+      # Grounding DINO 1.5 through the DDS cloud API. 0.3.3 provides DetectionTask
+      # and does not depend on opencv-python (which would replace the contrib cv2).
+      - dds-cloudapi-sdk==0.3.3
+
+      # Eye-in-hand RealSense D435 (perception during execution)
+      - pyrealsense2>=2.55
+
       # Robot bridge: pose_config.yaml
       - pyyaml>=6

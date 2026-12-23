@@ -1,5 +1,5 @@
 """
-interaction_probability.py
+interaction_prob.py
 
 Input
 -----

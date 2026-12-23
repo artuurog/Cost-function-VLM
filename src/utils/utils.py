@@ -243,85 +243,57 @@ def list_objects_vlm(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# GroundingDINO — open-vocabulary object detection
+# Grounding DINO 1.5 — open-vocabulary object detection  (DDS cloud API)
 # ─────────────────────────────────────────────────────────────────────────────
-
-# Module-level cache so the model is loaded only once per process
-_DINO_PROCESSOR = None
-_DINO_MODEL      = None
-_DINO_DEVICE     = None
-
 
 def detect_objects_dino(
     frame:     np.ndarray,
     labels:    list[str],
+    token:     str,
     threshold: float = 0.30,
 ) -> dict[str, tuple]:
     """
-    Run GroundingDINO on a single frame given a list of text labels.
+    Run Grounding DINO 1.5 Pro on a single frame given a list of text labels.
+    The model is served by the DeepDataSpace (DDS) cloud API, which needs an
+    API token (https://cloud.deepdataspace.com).
 
     Parameters
     ----------
     frame     : BGR frame (numpy array)
     labels    : list of object label strings (from list_objects_vlm)
-    threshold : confidence threshold for both box and text scores
+    token     : DDS cloud API token
+    threshold : bounding-box confidence threshold
 
     Returns
     -------
     detections : dict  { label -> (cx, cy, x1, y1, x2, y2, score) }
                  One entry per label; the highest-confidence box is kept.
     """
-    import torch
-    from transformers import (
-        AutoProcessor,
-        AutoModelForZeroShotObjectDetection,
+    import tempfile
+    from dds_cloudapi_sdk import (
+        Client, Config, DetectionModel, DetectionTarget, DetectionTask, TextPrompt,
     )
 
-    global _DINO_PROCESSOR, _DINO_MODEL, _DINO_DEVICE
+    client = Client(Config(token))
+    with tempfile.TemporaryDirectory() as tmp:
+        image_path = str(Path(tmp) / "frame.jpg")
+        cv2.imwrite(image_path, frame)
+        image_url = client.upload_file(image_path)
 
-    # ── Lazy-load model ───────────────────────────────────────────────────────
-    if _DINO_PROCESSOR is None:
-        _DINO_DEVICE   = "cuda" if torch.cuda.is_available() else "cpu"
-        model_id       = "IDEA-Research/grounding-dino-base"
-        print(f"[DINO]  Loading '{model_id}' on {_DINO_DEVICE} ...")
-        _DINO_PROCESSOR = AutoProcessor.from_pretrained(model_id)
-        _DINO_MODEL     = AutoModelForZeroShotObjectDetection.from_pretrained(
-            model_id
-        ).to(_DINO_DEVICE)
-        print("[DINO]  Model ready.")
-
-    # ── Build text query ──────────────────────────────────────────────────────
-    # GroundingDINO expects labels joined with " . " and ending with " ."
-    text_query = " . ".join(labels) + " ."
-
-    h, w = frame.shape[:2]
-    pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-
-    inputs = _DINO_PROCESSOR(
-        images=pil_img,
-        text=text_query,
-        return_tensors="pt",
-    ).to(_DINO_DEVICE)
-
-    with torch.no_grad():
-        outputs = _DINO_MODEL(**inputs)
-
-    results = _DINO_PROCESSOR.post_process_grounded_object_detection(
-        outputs,
-        inputs.input_ids,
-        threshold=threshold,
-        text_threshold=threshold,
-        target_sizes=[(h, w)],
-    )[0]
+    task = DetectionTask(
+        image_url=image_url,
+        prompts=[TextPrompt(text=" . ".join(labels))],
+        targets=[DetectionTarget.BBox],
+        model=DetectionModel.GDino1_5_Pro,
+        bbox_threshold=threshold,
+    )
+    client.run_task(task)
 
     # ── Build output dict ─────────────────────────────────────────────────────
     detections: dict[str, tuple] = {}
-    boxes            = results["boxes"].cpu().numpy()   # (N, 4) xyxy
-    scores           = results["scores"].cpu().numpy()  # (N,)
-    detected_labels  = results["labels"]                # list[str]
-
-    for box, score, det_label in zip(boxes, scores, detected_labels):
-        x1, y1, x2, y2 = box.astype(int)
+    for obj in task.result.objects:
+        x1, y1, x2, y2 = (int(v) for v in obj.bbox)
+        score, det_label = obj.score, obj.category
         cx = int((x1 + x2) / 2)
         cy = int((y1 + y2) / 2)
 
@@ -407,11 +379,7 @@ class Sam2Segmenter:
         object_masks : object label -> boolean mask (H, W)
         hand_masks   : one boolean mask (H, W) per hand, in the order of *hands*
         """
-        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-        pixel_values = self._processor(images=image, return_tensors="pt")["pixel_values"]
-        with self._torch.no_grad():
-            embeddings = self._model.get_image_embeddings(pixel_values.to(self._device))
-
+        image, embeddings = self._encode(frame_bgr)
         labels = list(boxes)
         object_masks = self._decode(
             image, embeddings,
@@ -425,17 +393,30 @@ class Sam2Segmenter:
         ) if hands else []
         return dict(zip(labels, object_masks)), hand_masks
 
+    def segment_point(self, frame_bgr: np.ndarray, point: tuple) -> np.ndarray:
+        """Boolean mask (H, W) of the object under the pixel *point* = (u, v)."""
+        image, embeddings = self._encode(frame_bgr)
+        return self._decode(image, embeddings, boxes=None, points=[[list(point)]])[0]
+
+    def _encode(self, frame_bgr: np.ndarray) -> tuple:
+        """The frame as a PIL image and its SAM2 image embeddings (computed once)."""
+        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        pixel_values = self._processor(images=image, return_tensors="pt")["pixel_values"]
+        with self._torch.no_grad():
+            embeddings = self._model.get_image_embeddings(pixel_values.to(self._device))
+        return image, embeddings
+
     def _decode(
         self,
         image:      Image.Image,
         embeddings: list,
-        boxes:      list[list[float]],
+        boxes:      list[list[float]] | None,
         points:     list[list[list[float]]],
     ) -> list[np.ndarray]:
-        """One mask per prompt (box plus positive points), from shared image embeddings."""
+        """One mask per prompt (optional box plus positive points), from shared embeddings."""
         inputs = self._processor(
             images=image,
-            input_boxes=[boxes],
+            input_boxes=[boxes] if boxes is not None else None,
             input_points=[points],
             input_labels=[[[1] * len(p) for p in points]],
             return_tensors="pt",
@@ -443,7 +424,7 @@ class Sam2Segmenter:
         with self._torch.no_grad():
             outputs = self._model(
                 image_embeddings=embeddings,
-                input_boxes=inputs["input_boxes"],
+                input_boxes=inputs.get("input_boxes"),
                 input_points=inputs["input_points"],
                 input_labels=inputs["input_labels"],
                 multimask_output=False,
@@ -502,6 +483,7 @@ class MultiObjectTracker:
     ----------
     frame          : BGR first frame of the video
     detections     : output of detect_objects_dino() on the first frame
+    dds_token      : DDS cloud API token, used for re-detection
     redetect_every : re-run DINO every N frames  (0 = never re-detect)
     dino_threshold : confidence threshold used during re-detection
     """
@@ -510,10 +492,12 @@ class MultiObjectTracker:
         self,
         frame:          np.ndarray,
         detections:     dict[str, tuple],
+        dds_token:      str,
         redetect_every: int   = 30,
         dino_threshold: float = 0.30,
     ):
         self.labels         = list(detections.keys())
+        self.dds_token      = dds_token
         self.redetect_every = redetect_every
         self.dino_threshold = dino_threshold
         self._frame_count   = 0
@@ -543,9 +527,9 @@ class MultiObjectTracker:
         self._bboxes[label]   = (x1, y1, bw, bh)
 
     def _redetect(self, frame: np.ndarray) -> None:
-        """Re-run GroundingDINO and reinitialize trackers for re-detected objects."""
+        """Re-run Grounding DINO 1.5 and reinitialize trackers for re-detected objects."""
         try:
-            new_dets = detect_objects_dino(frame, self.labels, self.dino_threshold)
+            new_dets = detect_objects_dino(frame, self.labels, self.dds_token, self.dino_threshold)
             for label, det in new_dets.items():
                 _cx, _cy, x1, y1, x2, y2, _score = det
                 self._init_tracker(frame, label, x1, y1, x2, y2)

@@ -423,6 +423,9 @@ class RobotSocketClient:
     - The controller responds with 'ACK\\n' on success or 'ERR <msg>\\n' on failure.
     - On ERR the client raises RobotCommunicationError.
     - recv_timeout: seconds to wait for ACK before raising TimeoutError.
+    - 'GET_POSE\n' asks for the current TCP pose in the base frame; the
+      controller replies 'POSE <x> <y> <z> <qw> <qx> <qy> <qz>\n' (mm, ABB
+      quaternion). Used by the perception module (src/perception).
     """
 
     ENCODING = "utf-8"
@@ -520,6 +523,17 @@ class RobotSocketClient:
             raise RobotCommunicationError(
                 f"Unexpected response from controller: '{response}'"
             )
+
+    def get_pose(self) -> tuple[Position, Quaternion]:
+        """Current TCP position [mm] and orientation in the robot base frame."""
+        if self._sock is None:
+            raise RuntimeError("Socket is not connected. Call connect() first.")
+        self._sock.sendall(b"GET_POSE\n")
+        reply = self._receive_line().split()
+        if len(reply) != 8 or reply[0] != "POSE":
+            raise RobotCommunicationError(f"Unexpected reply to GET_POSE: {' '.join(reply)!r}")
+        x, y, z, qw, qx, qy, qz = (float(v) for v in reply[1:])
+        return Position(x, y, z), Quaternion(qw, qx, qy, qz)
 
     def _receive_line(self) -> str:
         """Read bytes until '\\n' and return the decoded stripped line."""

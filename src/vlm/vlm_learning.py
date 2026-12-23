@@ -31,6 +31,9 @@ KEYFRAMES_DIR: str = "results/keyframes"          # directory with keyframe
 PROBABILITY_FILE: str = "results/interaction_probability.txt"  # optional fallback
 OUTPUT_DIR: str = "results/pddl"                  # where the 3 PDDL files are saved
 
+# Generic PDDL templates completed by the VLM (domain, problem, plan)
+TEMPLATES_DIR: str = "pddl/templates"
+
 # Short identifier used to name the output files and the PDDL (domain problem).
 TASK_NAME: str = "sorting_task"
 
@@ -41,8 +44,7 @@ OBJECT_NAMES: List[str] = []
 # --- Planning behaviour -------------------------------------------------------
 ROBOT_SKILLSET: List[str] = ["grasp", "move", "drop", "orient", "gripper_open", "gripper_close"]
 
-LOCALIZE_POINTS: bool = True   
-REFINE_PLAN: bool = True     
+LOCALIZE_POINTS: bool = True   # grasp / release localisation per keyframe
 
 # --- Generation settings ------------------------------------------------------
 MAX_NEW_TOKENS: int = 2048
@@ -271,7 +273,10 @@ def _system_prompt() -> str:
         "as a PDDL task plan that the robot can execute.\n\n"
         f"The robot can only perform these primitive actions: {skills}. Build the "
         "domain actions out of this skillset.\n\n"
-        "Produce three PDDL components and wrap each one in the exact delimiters "
+        "You are given three PDDL templates (domain, problem, plan). They are generic: "
+        "complete and modify them, following the instructions they contain, so that "
+        "they represent the demonstrated task. Do not write PDDL from scratch.\n\n"
+        "Return the three completed components wrapped in the exact delimiters "
         "shown below, with valid PDDL inside and nothing else between the tags:\n"
         "<DOMAIN>\n(define (domain ...) ...)\n</DOMAIN>\n"
         "<PROBLEM>\n(define (problem ...) (:domain ...) ...)\n</PROBLEM>\n"
@@ -310,8 +315,8 @@ def _localization_prompt(keyframe: Keyframe) -> List[Message]:
     ]
 
 
-def _planning_message(keyframes: List[Keyframe]) -> Message:
-    """Stage 2 user message: interleave each keyframe image with its labelled text."""
+def _planning_message(keyframes: List[Keyframe], templates: Dict[str, str]) -> Message:
+    """Stage 2 user message: the keyframes with their labels, then the PDDL templates."""
     content: List[Dict[str, object]] = []
 
     header = "Here is the demonstration, keyframe by keyframe in temporal order."
@@ -333,25 +338,16 @@ def _planning_message(keyframes: List[Keyframe]) -> Message:
         {
             "type": "text",
             "text": (
-                "Now infer the task and output the DOMAIN, PROBLEM and PLANNER "
-                "components in the required delimited format."
+                "PDDL templates to complete:\n\n"
+                f"=== DOMAIN TEMPLATE ===\n{templates['domain']}\n"
+                f"=== PROBLEM TEMPLATE ===\n{templates['problem']}\n"
+                f"=== PLAN TEMPLATE ===\n{templates['plan']}\n"
+                "Now infer the task, complete the templates, and output the DOMAIN, "
+                "PROBLEM and PLANNER components in the required delimited format."
             ),
         }
     )
     return {"role": "user", "content": content}
-
-
-def _refine_prompt(draft: str) -> str:
-    """Stage 3 prompt: text-only self-critique and refinement."""
-    return (
-        "Critically review the PDDL task plan you produced (below). Check for "
-        "logical inconsistencies and missing preconditions between consecutive "
-        "actions, unreachable goals, and symbol mismatches across the three "
-        "components. Do NOT re-examine any images; reason only on the text. Then "
-        "output the corrected DOMAIN, PROBLEM and PLANNER using the same delimited "
-        "format. If the plan is already correct, return it unchanged.\n\n"
-        f"{draft}"
-    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -368,20 +364,24 @@ def localize_contact_points(backend: VLMBackend, keyframes: List[Keyframe]) -> N
             kf.notes = ""
 
 
-def generate_task_plan(backend: VLMBackend, keyframes: List[Keyframe]) -> str:
-    """Stage 2: produce the initial DOMAIN / PROBLEM / PLANNER draft."""
-    messages: List[Message] = [
-        _text("system", _system_prompt()),
-        _planning_message(keyframes),
-    ]
-    return backend.chat(messages)
+def load_templates(templates_dir: str) -> Dict[str, str]:
+    """Read the generic domain / problem / plan templates."""
+    directory = Path(templates_dir)
+    return {
+        name: (directory / f"{name}_template.pddl").read_text(encoding="utf-8")
+        for name in ("domain", "problem", "plan")
+    }
 
 
-def refine_task_plan(backend: VLMBackend, draft: str) -> str:
-    """Stage 3: self-critique and refine the draft (text-only)."""
+def generate_task_plan(
+    backend:   VLMBackend,
+    keyframes: List[Keyframe],
+    templates: Dict[str, str],
+) -> str:
+    """Stage 2: complete the DOMAIN / PROBLEM / PLANNER templates."""
     messages: List[Message] = [
         _text("system", _system_prompt()),
-        _text("user", _refine_prompt(draft)),
+        _planning_message(keyframes, templates),
     ]
     return backend.chat(messages)
 
@@ -445,16 +445,11 @@ def run() -> Dict[str, Path]:
         print("[INFO] Stage 1 — localizing grasp / release points ...")
         localize_contact_points(backend, keyframes)
 
-    print("[INFO] Stage 2 — generating initial task plan ...")
-    draft = generate_task_plan(backend, keyframes)
-
-    final = draft
-    if REFINE_PLAN:
-        print("[INFO] Stage 3 — self-critique and refinement ...")
-        final = refine_task_plan(backend, draft)
+    print("[INFO] Stage 2 — completing the PDDL templates ...")
+    output = generate_task_plan(backend, keyframes, load_templates(TEMPLATES_DIR))
 
     print("[INFO] Parsing PDDL sections ...")
-    sections = parse_pddl_sections(final)
+    sections = parse_pddl_sections(output)
 
     written = write_pddl_files(sections, OUTPUT_DIR, TASK_NAME)
     print("[DONE] PDDL files written:")

@@ -329,10 +329,9 @@ def _p90(values: np.ndarray) -> float:
 
 
 def _p10(values: np.ndarray) -> float:
-    """10th percentile; falls back to a small positive value."""
+    """10th percentile of the finite values."""
     v = np.asarray(values, dtype=np.float64).ravel()
-    v = v[np.isfinite(v) & (v > 0)]
-    return float(np.percentile(v, 10)) if len(v) > 0 else 1e-6
+    return float(np.percentile(v[np.isfinite(v)], 10))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -563,7 +562,8 @@ def compute_global_normalisation(
     all_vrel = _vrel_for_hand(ph)
     if ph2 is not None:
         all_vrel += _vrel_for_hand(ph2)
-    v_th = _p10(np.concatenate(all_vrel)) if all_vrel else 1e-6
+    # P10 over all ||v_oi(t)||, zeros included; frame 0 has no finite difference
+    v_th = _p10(np.concatenate(all_vrel))
 
     # ── R_ref ─────────────────────────────────────────────────────────────────
     R_vals = []

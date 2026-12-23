@@ -3,12 +3,14 @@
 Full hand-object tracking pipeline for an RGB video.
 """
 
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from utils import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
+from utils import (  # noqa: E402
     MP_HANDS,
     # Data structures
     FrameResult,
@@ -41,7 +43,8 @@ OUTPUT_PATH = "results/tracking_results.txt"
 HF_TOKEN  = ""                    # your HuggingFace access token ("hf_...")
 VLM_MODEL = "allenai/Molmo2-8B"   # model used for object listing
 
-# GroundingDINO settings
+# Grounding DINO 1.5 Pro (DDS cloud API, https://cloud.deepdataspace.com)
+DDS_TOKEN       = ""           # your DDS cloud API token
 DINO_THRESHOLD  = 0.30         # detection confidence threshold
 REDETECT_EVERY  = 30           # re-run DINO every N frames (0 = disabled)
 
@@ -175,19 +178,20 @@ def run_pipeline(
 
     # ─── STEP 3 — GroundingDINO detection on first frame ─────────────────────
     print("\n" + "=" * 60)
-    print("  STEP 3 — GroundingDINO detection on first frame")
+    print("  STEP 3 — Grounding DINO 1.5 detection on first frame")
     print("=" * 60)
-    detections = detect_objects_dino(first_frame, object_labels, DINO_THRESHOLD)
+    detections = detect_objects_dino(first_frame, object_labels, DDS_TOKEN, DINO_THRESHOLD)
 
     if not detections:
         raise RuntimeError(
-            "GroundingDINO found no objects above the confidence threshold. "
+            "Grounding DINO found no objects above the confidence threshold. "
             f"Try lowering DINO_THRESHOLD (currently {DINO_THRESHOLD})."
         )
 
     # ─── STEP 4 — Initialize object and hand trackers ────────────────────────
     obj_tracker  = MultiObjectTracker(
         first_frame, detections,
+        dds_token=DDS_TOKEN,
         redetect_every=REDETECT_EVERY,
         dino_threshold=DINO_THRESHOLD,
     )
