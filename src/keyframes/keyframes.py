@@ -264,7 +264,7 @@ def main() -> None:
                 "Running interaction_probability pipeline..."
             )
             try:
-                from interaction_probability import compute_interaction_probability
+                from interaction_prob import compute_interaction_probability
                 compute_interaction_probability(
                     cost_path   = "results/cost_function.txt",
                     output_path = PROBABILITY_FILE,

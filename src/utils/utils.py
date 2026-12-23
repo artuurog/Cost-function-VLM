@@ -169,8 +169,10 @@ def extract_first_frame(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# VLM — object listing  (OpenAI API)
+# VLM — object listing  (HuggingFace router, OpenAI-compatible API)
 # ─────────────────────────────────────────────────────────────────────────────
+
+HF_ROUTER_BASE_URL = "https://router.huggingface.co/v1"
 
 _VLM_SYSTEM_PROMPT = (
     "You are an expert object detector specializing in table-top manipulation scenes."
@@ -204,14 +206,14 @@ def list_objects_vlm(
     Parameters
     ----------
     frame   : BGR first frame of the video
-    api_key : API key  (use "API_KEY" as placeholder)
-    model   : model name ("Molmo2")
+    api_key : HuggingFace access token ("hf_...")
+    model   : model id served by the router, e.g. "allenai/Molmo2-8B"
 
     Returns
     -------
     labels : list of object label strings
     """
-    client = OpenAI(api_key=api_key)
+    client = OpenAI(base_url=HF_ROUTER_BASE_URL, api_key=api_key)
     b64    = _encode_frame_base64(frame)
 
     print(f"[VLM]  Querying {model} for object labels ...")

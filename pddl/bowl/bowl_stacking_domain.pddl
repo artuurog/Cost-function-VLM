@@ -122,7 +122,7 @@
   )
 
   ;; -----------------------------------------------------------------------
-  ;; Action: release
+  ;; Action: drop
   ;; -----------------------------------------------------------------------
   ;; Robot opens its gripper and deposits the bowl into the target bowl.
   ;; The stacking ORDER constraint is enforced here:
@@ -136,7 +136,7 @@
   ;;                (stacked-in-target b2)  [bottom-up order]
   ;; Effect     : b is stacked in target, gripper free
   ;; -----------------------------------------------------------------------
-  (:action release
+  (:action drop
     :parameters (?r - robot ?b - bowl ?tb - bowl ?loc - location)
     :precondition
       (and

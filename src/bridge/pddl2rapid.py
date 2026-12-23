@@ -1,13 +1,13 @@
 """
-pddl_to_rapid_bridge.py
-=======================
+pddl2rapid.py
+=============
 Translates a PDDL planner file into ABB RAPID motion commands and streams them to the robot controller
 over a TCP/IP socket.
 
 
 Usage
 -----
-  python pddl_to_rapid_bridge.py \
+  python pddl2rapid.py \
       --planner  tool_usage_planner.pddl \
       --config   pose_config.yaml \
       --host     192.168.125.1 \
@@ -193,6 +193,10 @@ class PoseRegistry:
         quat = self._orientations[orientation_name]["quaternion"]
         return Quaternion(*quat)
 
+    def has_orientation(self, name: str) -> bool:
+        """True when *name* is registered under `orientations`."""
+        return name in self._orientations
+
     def get_speed(self, location_name: str) -> str:
         """Return the RAPID speed data identifier for *location_name*."""
         return self._locations.get(location_name, {}).get("speed_data", "v100")
@@ -275,13 +279,6 @@ class RAPIDCommandBuilder:
         """Close the Electric Parallel Gripper."""
         return "EGP_CLOSE;"
 
-    def wait_io(self, signal: str, value: int = 1, timeout: float = 5.0) -> str:
-        """
-        Wait for a digital input to reach *value* (used for grasp verification).
-        Translates to RAPID WaitDI with a timeout.
-        """
-        return f"WaitDI {signal},{value}\\MaxTime:={timeout:.1f};"
-
     def comment(self, text: str) -> str:
         """Insert a RAPID comment line (sent as metadata, not executed)."""
         return f"! {text}"
@@ -294,20 +291,19 @@ class RAPIDCommandBuilder:
 class PDDLToRAPIDTranslator:
     """
     Translates a list of PDDLAction objects into sequences of RAPID
-    instruction strings using the PoseRegistry and RAPIDCommandBuilder.
+    instruction strings, one robot atomic skill per PDDL action:
 
-    Each PDDL action is handled by a dedicated private method.
-    Unknown actions raise a TranslationError.
+        grasp, move, drop, orient, gripper_open, gripper_close
+
+    For grasp, move and drop the Cartesian target is the action's last
+    argument; for orient, the orientation is the argument registered under
+    `orientations` in the pose config and the location is the last argument.
+    Any other action raises a TranslationError.
     """
-
-    # Digital input signal name for grip confirmation (controller-side)
-    GRIP_CONFIRM_SIGNAL = "di_grip_ok"
 
     def __init__(self, pose_registry: PoseRegistry) -> None:
         self._reg = pose_registry
         self._builder = RAPIDCommandBuilder()
-        # Track the last known orientation descriptor for orient actions
-        self._current_orientation: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -318,198 +314,89 @@ class PDDLToRAPIDTranslator:
         Translate *actions* and return a list of (action, [rapid_instructions])
         pairs preserving order.
         """
-        result: list[tuple[PDDLAction, list[str]]] = []
-        for action in actions:
-            instructions = self._dispatch(action)
-            result.append((action, instructions))
-        return result
+        return [(action, self._dispatch(action)) for action in actions]
 
     # ------------------------------------------------------------------
     # Dispatcher
     # ------------------------------------------------------------------
 
     def _dispatch(self, action: PDDLAction) -> list[str]:
-        """Route *action* to the appropriate handler method."""
-        handler = getattr(self, f"_handle_{action.name}", None)
-        if handler is None:
-            raise TranslationError(
-                f"No RAPID translation defined for PDDL action '{action.name}'. "
-                f"Add a _handle_{action.name}() method to PDDLToRAPIDTranslator."
-            )
-        return handler(action)
+        """Route *action* to the handler of its atomic skill."""
+        match action.name:
+            case "grasp":
+                return self._grasp(action)
+            case "move":
+                return self._move(action)
+            case "drop":
+                return self._drop(action)
+            case "orient":
+                return self._orient(action)
+            case "gripper_open":
+                return [self._builder.comment(repr(action)), self._builder.egp_open()]
+            case "gripper_close":
+                return [self._builder.comment(repr(action)), self._builder.egp_close()]
+            case _:
+                raise TranslationError(
+                    f"'{action.name}' is not a robot atomic skill; plan actions must be "
+                    "one of grasp, move, drop, orient, gripper_open, gripper_close."
+                )
 
     # ------------------------------------------------------------------
-    # Action handlers
+    # Atomic skills
     # ------------------------------------------------------------------
 
-    def _handle_move(self, action: PDDLAction) -> list[str]:
-        """
-        (move ?robot ?from ?to)
-        → MoveJ to the destination location.
+    def _target(self, action: PDDLAction) -> str:
+        """The action's last argument: the location the skill acts on."""
+        if len(action.params) < 2:
+            raise TranslationError(f"'{action.name}' needs a target argument: {action}")
+        return action.params[-1]
 
-        The motion type (MoveJ / MoveL) is read from the pose config
-        of the destination location.
-        """
-        # params: [robot, from_loc, to_loc]
-        if len(action.params) < 3:
-            raise TranslationError(f"'move' expects 3 params, got: {action.params}")
-
-        to_loc = action.params[2]
-        target = self._reg.get_target(to_loc)
-        speed  = self._reg.get_speed(to_loc)
-        zone   = self._reg.get_zone(to_loc)
-        motion = self._reg.get_motion_type(to_loc)
-
-        cmds = [self._builder.comment(f"move → {to_loc}")]
-        if motion == "MoveL":
-            cmds.append(self._builder.move_l(target, speed, zone))
-        else:
-            cmds.append(self._builder.move_j(target, speed, zone))
-        return cmds
-
-    def _handle_grasp(self, action: PDDLAction) -> list[str]:
-        """
-        (grasp ?robot ?tool ?grasp_point ?location)
-        → MoveJ to the tool location (pre-grasp approach handled by planner)
-          + EGP_CLOSE
-        """
-        # params: [robot, tool, grasp_point, location]
-        if len(action.params) < 4:
-            raise TranslationError(f"'grasp' expects 4 params, got: {action.params}")
-
-        loc   = action.params[3]
+    def _move(self, action: PDDLAction) -> list[str]:
+        """move → MoveJ / MoveL (from the pose config) to the target location."""
+        loc    = self._target(action)
         target = self._reg.get_target(loc)
         speed  = self._reg.get_speed(loc)
         zone   = self._reg.get_zone(loc)
+        motion = (self._builder.move_l if self._reg.get_motion_type(loc) == "MoveL"
+                  else self._builder.move_j)
+        return [self._builder.comment(repr(action)), motion(target, speed, zone)]
 
-        tool_name  = action.params[1]
-        grasp_name = action.params[2]
-
+    def _grasp(self, action: PDDLAction) -> list[str]:
+        """grasp → MoveJ to the object location + close the gripper."""
+        loc = self._target(action)
         return [
-            self._builder.comment(f"grasp {tool_name} at {grasp_name}"),
-            self._builder.move_j(target, speed, zone),
+            self._builder.comment(repr(action)),
+            self._builder.move_j(self._reg.get_target(loc),
+                                 self._reg.get_speed(loc), self._reg.get_zone(loc)),
             self._builder.egp_close(),
         ]
 
-    def _handle_verify_grasp(self, action: PDDLAction) -> list[str]:
-        """
-        (verify_grasp ?robot ?tool ?grasp_point)
-        → WaitDI on grip-confirmation digital input.
-          No physical motion is required; this is a controller-side check.
-        """
-        tool_name = action.params[1] if len(action.params) > 1 else "tool"
+    def _drop(self, action: PDDLAction) -> list[str]:
+        """drop → MoveL (linear descent) to the target location + open the gripper."""
+        loc = self._target(action)
         return [
-            self._builder.comment(f"verify_grasp – waiting for grip confirmation on {tool_name}"),
-            self._builder.wait_io(self.GRIP_CONFIRM_SIGNAL, value=1, timeout=5.0),
-        ]
-
-    def _handle_orient_vertical(self, action: PDDLAction) -> list[str]:
-        """
-        (orient_vertical ?robot ?tool ?orientation ?location)
-        → MoveJ to the same Cartesian position with the vertical quaternion applied.
-
-        The current location is read from the last known position (param[3]).
-        """
-        return self._apply_orientation(action, orientation_name="vertical_orient")
-
-    def _handle_orient_hammer_strike(self, action: PDDLAction) -> list[str]:
-        """
-        (orient_hammer_strike ?robot ?tool ?orientation ?location)
-        → MoveJ to the same Cartesian position with the hammer-strike quaternion applied.
-        """
-        return self._apply_orientation(action, orientation_name="hammer_strike_orient")
-
-    def _handle_approach_target(self, action: PDDLAction) -> list[str]:
-        """
-        (approach_target ?robot ?tool ?target ?above_target)
-        → MoveJ to the above-target waypoint (already in the pose config).
-          The robot should already be near this location after the prior move;
-          this step enforces the correct approach axis.
-        """
-        # params: [robot, tool, target_loc, above_target_loc]
-        if len(action.params) < 4:
-            raise TranslationError(
-                f"'approach_target' expects 4 params, got: {action.params}"
-            )
-
-        above_loc = action.params[3]
-        target    = self._reg.get_target(above_loc)
-        speed     = self._reg.get_speed(above_loc)
-        zone      = self._reg.get_zone(above_loc)
-
-        return [
-            self._builder.comment(f"approach_target – descend to pre-contact waypoint {above_loc}"),
-            self._builder.move_j(target, speed, zone),
-        ]
-
-    def _handle_place(self, action: PDDLAction) -> list[str]:
-        """
-        (place ?robot ?tool ?tip ?target ?above_target)
-        → MoveL (linear descent) to the contact target + EGP_OPEN to release.
-        """
-        # params: [robot, tool, tip, target_loc, above_target_loc]
-        if len(action.params) < 5:
-            raise TranslationError(f"'place' expects 5 params, got: {action.params}")
-
-        target_loc = action.params[3]
-        target     = self._reg.get_target(target_loc)
-        speed      = self._reg.get_speed(target_loc)
-        zone       = self._reg.get_zone(target_loc)
-        tool_name  = action.params[1]
-        tip_name   = action.params[2]
-
-        return [
-            self._builder.comment(
-                f"place {tool_name} tip ({tip_name}) onto {target_loc}"
-            ),
-            self._builder.move_l(target, speed, zone),   # linear descent
-            self._builder.egp_open(),                     # release tool
-        ]
-
-    def _handle_release(self, action: PDDLAction) -> list[str]:
-        """
-        (release ?robot ?tool ?location)
-        → EGP_OPEN (abort grasp or intermediate re-grasp).
-        """
-        tool_name = action.params[1] if len(action.params) > 1 else "tool"
-        return [
-            self._builder.comment(f"release {tool_name}"),
+            self._builder.comment(repr(action)),
+            self._builder.move_l(self._reg.get_target(loc),
+                                 self._reg.get_speed(loc), self._reg.get_zone(loc)),
             self._builder.egp_open(),
         ]
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
-    def _apply_orientation(
-        self, action: PDDLAction, orientation_name: str
-    ) -> list[str]:
-        """
-        Shared logic for orient_vertical / orient_hammer_strike.
-        Retrieves the current location from the action params, patches
-        its orientation, and emits a MoveJ to the same position with
-        the new quaternion.
-        """
-        # params: [robot, tool, orientation_descriptor, location]
-        if len(action.params) < 4:
+    def _orient(self, action: PDDLAction) -> list[str]:
+        """orient → MoveJ to the same location with the requested orientation."""
+        orientation = next(
+            (p for p in action.params if self._reg.has_orientation(p)), None
+        )
+        if orientation is None:
             raise TranslationError(
-                f"'{action.name}' expects 4 params, got: {action.params}"
+                f"'orient' has no argument registered under 'orientations' in the "
+                f"pose config: {action}"
             )
-
-        loc    = action.params[3]
-        target = self._reg.get_target(loc)
-        patched = self._reg.patch_orientation(target, orientation_name)
-        speed  = self._reg.get_speed(loc)
-        # Use 'fine' zone for orientation changes to ensure exact pose is reached
-        zone   = "fine"
-
-        self._current_orientation = orientation_name
-
+        loc     = self._target(action)
+        patched = self._reg.patch_orientation(self._reg.get_target(loc), orientation)
+        # 'fine' zone so the exact orientation is reached before the next skill
         return [
-            self._builder.comment(
-                f"{action.name} – reorient at {loc} using '{orientation_name}'"
-            ),
-            self._builder.move_j(patched, speed, zone),
+            self._builder.comment(repr(action)),
+            self._builder.move_j(patched, self._reg.get_speed(loc), "fine"),
         ]
 
 

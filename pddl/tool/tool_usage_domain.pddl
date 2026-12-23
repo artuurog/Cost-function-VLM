@@ -37,7 +37,6 @@
     (robot_at          ?r - robot    ?l - location)
     (gripper_empty     ?r - robot)
     (gripper_holding   ?r - robot    ?t - tool)
-    (gripper_secure    ?r - robot    ?t - tool)   ; confirmed grip at handle
 
     ; --- tool properties ---
     (tool_at           ?t - tool     ?l - location)
@@ -60,15 +59,14 @@
     (hammer_ready      ?t - tool ?r - robot)  ; strike orient + secure grip
 
     ; --- task progress ---
-    (pre_contact_reached ?r - robot ?tgt - target)  ; robot above target
     (task_complete       ?t - tool  ?tgt - target)
   )
 
   ; ----------------------------------------------------------
-  ; ACTIONS
+  ; ACTIONS  (atomic skills: grasp, orient, move, drop, gripper_open)
   ; ----------------------------------------------------------
 
-  ; --- 1. GRASP ---------------------------------------------------
+  ; --- GRASP ------------------------------------------------------
   ; Move the gripper to the tool handle and close the gripper.
   ; The robot must be at the tool location and the gripper must be free.
   (:action grasp
@@ -86,55 +84,26 @@
     )
   )
 
-  ; --- 2. VERIFY_GRASP --------------------------------------------
-  ; Confirm that the gripper has a secure grip on the tool handle.
-  ; This check is mandatory before any motion with the tool.
-  (:action verify_grasp
-    :parameters (?r - robot ?t - tool ?g - grasp_point)
+  ; --- ORIENT -----------------------------------------------------
+  ; Rotate the end-effector holding the tool to the given orientation.
+  ;   * vertical orientation      -> screwdriver ready
+  ;   * hammer-strike orientation -> hammer ready (flat face down)
+  (:action orient
+    :parameters (?r - robot ?t - tool ?o - orientation ?l - location)
     :precondition (and
       (gripper_holding ?r ?t)
-      (tool_has_handle ?t ?g)
-    )
-    :effect (and
-      (gripper_secure ?r ?t)
-    )
-  )
-
-  ; --- 3. ORIENT_VERTICAL ----------------------------------------
-  ; Rotate the end-effector so the tool axis is vertical (pointing down).
-  ; Required for the screwdriver before contacting the target.
-  (:action orient_vertical
-    :parameters (?r - robot ?t - tool ?o - orientation ?l - location)
-    :precondition (and
-      (tool_is_screwdriver ?t)
-      (gripper_secure      ?r ?t)
-      (robot_at            ?r ?l)
-      (is_vertical_orient  ?o)
+      (robot_at        ?r ?l)
     )
     :effect (and
       (end_effector_orientation ?r ?o)
-      (screwdriver_ready        ?t ?r)
+      (when (and (tool_is_screwdriver ?t) (is_vertical_orient ?o))
+            (screwdriver_ready ?t ?r))
+      (when (and (tool_is_hammer ?t) (is_hammer_strike_orient ?o))
+            (hammer_ready ?t ?r))
     )
   )
 
-  ; --- 4. ORIENT_HAMMER_STRIKE ------------------------------------
-  ; Rotate the end-effector so the hammer flat-face is aligned downward,
-  ; ready to contact the target surface correctly.
-  (:action orient_hammer_strike
-    :parameters (?r - robot ?t - tool ?o - orientation ?l - location)
-    :precondition (and
-      (tool_is_hammer          ?t)
-      (gripper_secure          ?r ?t)
-      (robot_at                ?r ?l)
-      (is_hammer_strike_orient ?o)
-    )
-    :effect (and
-      (end_effector_orientation ?r ?o)
-      (hammer_ready             ?t ?r)
-    )
-  )
-
-  ; --- 5. MOVE ----------------------------------------------------
+  ; --- MOVE -------------------------------------------------------
   ; Move the robot (with or without a tool) from one location to another.
   ; If carrying a tool the orientation state is preserved.
   (:action move
@@ -148,39 +117,18 @@
     )
   )
 
-  ; --- 6. APPROACH_TARGET -----------------------------------------
-  ; Move to a safe pre-contact waypoint directly above the target.
-  ; Ensures the robot approaches along the correct axis.
-  (:action approach_target
-    :parameters (?r - robot ?t - tool ?tgt - target ?above_tgt - location)
-    :precondition (and
-      (gripper_holding ?r ?t)
-      (gripper_secure  ?r ?t)
-      (robot_at        ?r ?above_tgt)
-      (above           ?above_tgt ?tgt)
-      ; at least one orientation constraint must have been satisfied
-      (or (screwdriver_ready ?t ?r)
-          (hammer_ready      ?t ?r))
-    )
-    :effect (and
-      (pre_contact_reached ?r ?tgt)
-    )
-  )
-
-  ; --- 7. PLACE ---------------------------------------------------
-  ; Lower the tool tip onto the target.
-  ; Enforces tool-specific orientation constraints:
+  ; --- DROP -------------------------------------------------------
+  ; From the waypoint above the target, lower the tool tip onto the target
+  ; and release the tool. Enforces tool-specific orientation constraints:
   ;   * Screwdriver -> must be in vertical orientation
   ;   * Hammer      -> must be in hammer-strike (flat-face-down) orientation
-  (:action place
-    :parameters (?r - robot ?t - tool ?tp - tip ?tgt - target ?above_tgt - location)
+  (:action drop
+    :parameters (?r - robot ?t - tool ?tp - tip ?above_tgt - location ?tgt - target)
     :precondition (and
       (gripper_holding     ?r ?t)
-      (gripper_secure      ?r ?t)
       (tool_has_tip        ?t ?tp)
       (robot_at            ?r ?above_tgt)
       (above               ?above_tgt ?tgt)
-      (pre_contact_reached ?r ?tgt)
       ; tool-specific orientation guard
       (or
         (and (tool_is_screwdriver ?t) (screwdriver_ready ?t ?r))
@@ -188,18 +136,17 @@
       )
     )
     :effect (and
-      (at_target    ?tp  ?tgt)
+      (at_target     ?tp ?tgt)
       (task_complete ?t  ?tgt)
       ; robot releases tool at target
       (gripper_empty   ?r)
       (not (gripper_holding ?r ?t))
-      (not (gripper_secure  ?r ?t))
     )
   )
 
-  ; --- 8. RELEASE -------------------------------------------------
+  ; --- GRIPPER_OPEN -----------------------------------------------
   ; Open the gripper to release the tool (e.g. abort or regrasp).
-  (:action release
+  (:action gripper_open
     :parameters (?r - robot ?t - tool ?l - location)
     :precondition (and
       (gripper_holding ?r ?t)
@@ -209,7 +156,6 @@
       (gripper_empty      ?r)
       (tool_at            ?t ?l)
       (not (gripper_holding ?r ?t))
-      (not (gripper_secure  ?r ?t))
     )
   )
 

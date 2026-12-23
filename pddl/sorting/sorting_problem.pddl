@@ -51,7 +51,7 @@
   ;; -----------------------------------------------------------------------
   ;; All items must end up inside their assigned containers.
   ;; The order of operations is unconstrained at the PDDL level;
-  ;; the planner will find an optimal sequence of grasp/move/release actions.
+  ;; the planner will find an optimal sequence of grasp/move/drop actions.
   ;; -----------------------------------------------------------------------
   (:goal
     (and

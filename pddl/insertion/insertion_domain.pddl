@@ -56,10 +56,10 @@
   ; Actions
   ; ------------------------------------------------------------------------
 
-  ; --- pick_bead -----------------------------------------------------------
+  ; --- grasp ---------------------------------------------------------------
   ; The robot grasps a bead lying on the table.
   ; Precondition: gripper is free, bead is on the table, robot is at table.
-  (:action pick_bead
+  (:action grasp
     :parameters (?r - robot  ?b - bead  ?table - location)
     :precondition (and
       (robot-free    ?r)
@@ -74,31 +74,26 @@
     )
   )
 
-  ; --- move_to_stick -------------------------------------------------------
-  ; The robot carries the held bead from the table region to the abacus,
-  ; aligning the end-effector above the chosen stick.
-  (:action move_to_stick
-    :parameters (?r - robot  ?b - bead
-                 ?from - location  ?abacus - location  ?s - stick)
+  ; --- move ----------------------------------------------------------------
+  ; The robot moves its end-effector, with or without a bead, from one
+  ; workspace region to another (table -> abacus, abacus -> table).
+  (:action move
+    :parameters (?r - robot  ?from - location  ?to - location)
     :precondition (and
-      (robot-holding   ?r ?b)
-      (robot-at        ?r ?from)
-      (is-abacus       ?abacus)
-      (stick-available ?s)
-      (not (robot-at   ?r ?abacus))
+      (robot-at      ?r ?from)
+      (not (robot-at ?r ?to))
     )
     :effect (and
       (not (robot-at ?r ?from))
-      (robot-at      ?r ?abacus)
+      (robot-at      ?r ?to)
     )
   )
 
-  ; --- insert_bead ---------------------------------------------------------
-  ; The robot inserts the held bead onto the target stick.
-  ; This step involves contact forces at the end-effector (noted as a
-  ; challenge in the paper — see Insertion Task description and Table III).
-  (:action insert_bead
-    :parameters (?r - robot  ?b - bead  ?s - stick  ?abacus - location)
+  ; --- drop ----------------------------------------------------------------
+  ; The robot inserts the held bead onto the target stick and opens the
+  ; gripper (precise insertion, 2 mm clearance).
+  (:action drop
+    :parameters (?r - robot  ?b - bead  ?abacus - location  ?s - stick)
     :precondition (and
       (robot-holding   ?r ?b)
       (robot-at        ?r ?abacus)
@@ -112,22 +107,6 @@
       ; stick-available stays true: multiple beads per stick are allowed.
       ; To model single-bead sticks, uncomment the line below:
       ; (not (stick-available ?s))
-    )
-  )
-
-  ; --- move_to_table -------------------------------------------------------
-  ; The robot returns its empty gripper to the table to pick the next bead.
-  (:action move_to_table
-    :parameters (?r - robot  ?abacus - location  ?table - location)
-    :precondition (and
-      (robot-free  ?r)
-      (robot-at    ?r ?abacus)
-      (is-abacus   ?abacus)
-      (is-table    ?table)
-    )
-    :effect (and
-      (not (robot-at ?r ?abacus))
-      (robot-at      ?r ?table)
     )
   )
 

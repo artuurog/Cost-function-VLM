@@ -10,20 +10,14 @@
 ; Step 2 – Grasp the hammer at its handle (NOT the head)
 (grasp gofa_robot hammer_tool hammer_handle tool_rack_loc)
 
-; Step 3 – Verify the grip is secure on the handle
-(verify_grasp gofa_robot hammer_tool hammer_handle)
+; Step 3 – Orient the end-effector so the hammer flat-face points down
+(orient gofa_robot hammer_tool hammer_strike_orient tool_rack_loc)
 
-; Step 4 – Orient the end-effector so the hammer flat-face points down
-(orient_hammer_strike gofa_robot hammer_tool hammer_strike_orient tool_rack_loc)
-
-; Step 5 – Move to the waypoint directly above the target
+; Step 4 – Move to the waypoint directly above the target
 (move gofa_robot tool_rack_loc above_target_loc)
 
-; Step 6 – Execute the approach descent to the pre-contact pose
-(approach_target gofa_robot hammer_tool target_loc above_target_loc)
-
-; Step 7 – Lower the hammer tip (flat face) onto the target
-(place gofa_robot hammer_tool hammer_tip target_loc above_target_loc)
+; Step 5 – Lower the hammer tip (flat face) onto the target and release it
+(drop gofa_robot hammer_tool hammer_tip above_target_loc target_loc)
 
 ; ---- TASK COMPLETE ----
 ; Postcondition:

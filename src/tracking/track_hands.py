@@ -318,26 +318,12 @@ def print_frame_summary(result: FrameResult) -> None:
     if result.hands:
         for i, hand in enumerate(result.hands):
             print(f"  Hand [{i}] {hand.handedness}:")
-            print(f"    Centroid:    ({hand.centroid[0]:.1f}, {hand.centroid[1]:.1f})")
+            print(f"    Position:     ({hand.centroid[0]:.1f}, {hand.centroid[1]:.1f})")
             print(f"    Wrist (kp0):  ({hand.wrist[0]:.1f}, {hand.wrist[1]:.1f})")
             print(f"    Spread R(t):  {hand.hand_spread():.2f} px")
             print(f"    Bbox:         {hand.bbox}")
     else:
         print("  No hand detected.")
-
-    if result.objects:
-        for obj in result.objects:
-            print(f"  Object [{obj.track_id}] '{obj.label}' "
-                  f"conf={obj.confidence:.2f} "
-                  f"center=({obj.centroid[0]:.1f}, {obj.centroid[1]:.1f})")
-    else:
-        print("  No object detected.")
-
-    dists = result.hand_object_distances()
-    if dists:
-        print("  Hand-object distance [pixel]:")
-        for (h_idx, t_id), d in dists.items():
-            print(f"    Hand[{h_idx}] ↔ Obj[{t_id}]: {d:.1f} px")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -347,7 +333,7 @@ def print_frame_summary(result: FrameResult) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Video Hand-Object Interaction Tracker "
-                    "(MediaPipe + YOLOv8 + ByteTrack)"
+                    "(MediaPipe)"
     )
     parser.add_argument(
         "--input", "-i", required=True,
@@ -367,7 +353,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-hands", type=int, default=1,
-        help="Max number of hands to detect (default: 2)"
+        help="Max number of hands to detect (default: 1)"
     )
     parser.add_argument(
         "--mp-detect-conf", type=float, default=0.5,
@@ -418,6 +404,6 @@ if __name__ == "__main__":
     
     if len(results) > 1:
         hand_vel = compute_hand_velocity(results, fps)
-        print(f"\n[INFO] Velocity not computed for {len(hand_vel)} frame.")
+        print(f"\n[INFO] Hand velocity computed for {len(hand_vel)} frames.")
     
     print("\n[DONE] finished.")

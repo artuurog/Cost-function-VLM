@@ -1,6 +1,6 @@
 ; PDDL Domain – Block Stacking Task
 ; Robot: gofa_robot
-; Actions: grasp, move, release
+; Actions: grasp, move, drop
 
 (define (domain block-stacking)
 
@@ -74,11 +74,11 @@
     )
   )
 
-  ; RELEASE: the robot places the held block at the target location.
+  ; DROP: the robot places the held block at the target location.
   ; Preconditions: robot must be holding the block and positioned above the target.
   ; Effects: block is placed at the target, arm becomes free, location is occupied,
   ;          the block is now clear (nothing on top of it yet), and is marked as placed.
-  (:action release
+  (:action drop
     :parameters (?r - robot ?b - block ?l_target - location)
     :precondition (and
       (holding ?r ?b)           ; robot still holds the block

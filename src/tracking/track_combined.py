@@ -1,11 +1,6 @@
 """
 =================
 Full hand-object tracking pipeline for an RGB video.
-
-Dependencies
-------------
-  pip install opencv-python mediapipe openai pillow numpy
-  pip install torch torchvision transformers   # for GroundingDINO
 """
 
 from pathlib import Path
@@ -14,6 +9,7 @@ import cv2
 import numpy as np
 
 from utils import (
+    MP_HANDS,
     # Data structures
     FrameResult,
     # Video
@@ -38,12 +34,12 @@ from utils import (
 # User settings  — edit these before running
 # ─────────────────────────────────────────────────────────────────────────────
 
-VIDEO_PATH  = "C:/Users/user/Desktop/PoliMi/DOTTORATO/hand object interaction/video/my_demos/red_block1.mp4"
+VIDEO_PATH  = ""
 OUTPUT_PATH = "results/tracking_results.txt"
 
-# OpenAI settings
-OPENAI_API_KEY = "API_KEY"     # replace with your actual key
-VLM_MODEL      = "Molmo2"     # model used for object listing
+# VLM object listing (HuggingFace router)
+HF_TOKEN  = ""                    # your HuggingFace access token ("hf_...")
+VLM_MODEL = "allenai/Molmo2-8B"   # model used for object listing
 
 # GroundingDINO settings
 DINO_THRESHOLD  = 0.30         # detection confidence threshold
@@ -60,6 +56,10 @@ HAND_TRACK_CONFIDENCE   = 0.5
 # Processing settings
 DISPLAY      = True     # show annotated video in real time (press Q to quit)
 SKIP_FRAMES  = 0        # set > 0 to subsample (e.g. 1 = analyze every other frame)
+
+# A frame whose mean absolute grayscale difference from the last processed
+# frame is below this value is a duplicate and is skipped (0 = keep all frames)
+DUPLICATE_FRAME_THRESHOLD = 0.1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -91,7 +91,7 @@ def _annotate_frame(
         color = HAND_COLORS.get(hand.handedness, (200, 200, 200))
 
         # Skeleton connections defined by MediaPipe
-        for conn in cv2.solutions.hands.HAND_CONNECTIONS if hasattr(cv2, 'solutions') else []:
+        for conn in MP_HANDS.HAND_CONNECTIONS:
             pt1 = hand.keypoints[conn[0]].astype(int)
             pt2 = hand.keypoints[conn[1]].astype(int)
             cv2.line(out, tuple(pt1), tuple(pt2), color, 1, cv2.LINE_AA)
@@ -146,13 +146,13 @@ def run_pipeline(
     ----------
     video_path  : path to the input .mp4 video
     output_path : path for the output .txt results file
-    api_key     : OpenAI API key for the VLM object-listing step
+    api_key     : HuggingFace access token for the VLM object-listing step
 
     Returns
     -------
     frame_results : list[FrameResult]
-        One FrameResult per processed frame, containing hand and object
-        positions, bounding boxes, and segmentation masks.
+        One FrameResult per processed frame (duplicated frames are skipped),
+        with hand and object positions, bounding boxes and mask measurements.
     """
 
     # ─── STEP 1 — Extract first frame ────────────────────────────────────────
@@ -163,7 +163,7 @@ def run_pipeline(
 
     # ─── STEP 2 — VLM object listing ─────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("  STEP 2 — VLM object listing  (OpenAI)")
+    print("  STEP 2 — VLM object listing")
     print("=" * 60)
     object_labels = list_objects_vlm(first_frame, api_key, model=VLM_MODEL)
 
@@ -209,6 +209,8 @@ def run_pipeline(
 
     all_results: list[FrameResult] = []
     frame_idx   = 0
+    last_gray: np.ndarray | None = None   # last processed frame, for duplicate detection
+    duplicates  = 0
 
     try:
         while True:
@@ -220,6 +222,17 @@ def run_pipeline(
             if SKIP_FRAMES > 0 and frame_idx % (SKIP_FRAMES + 1) != 0:
                 frame_idx += 1
                 continue
+
+            # Skip duplicated frames: a repeated frame shows no motion and would
+            # alternate the finite-difference velocities between 0 and twice
+            # their true value
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if (last_gray is not None
+                    and np.mean(np.abs(gray - last_gray)) < DUPLICATE_FRAME_THRESHOLD):
+                duplicates += 1
+                frame_idx  += 1
+                continue
+            last_gray = gray
 
             timestamp_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
 
@@ -265,7 +278,8 @@ def run_pipeline(
         if DISPLAY:
             cv2.destroyAllWindows()
 
-    print(f"\n[INFO]  Processed {len(all_results)} frames.")
+    print(f"\n[INFO]  Processed {len(all_results)} frames "
+          f"({duplicates} duplicated frames skipped).")
 
     # ─── STEP 6 — Save results ────────────────────────────────────────────────
     print("\n" + "=" * 60)
@@ -376,7 +390,7 @@ if __name__ == "__main__":
         raise FileNotFoundError(f"Video not found: '{VIDEO_PATH}'")
 
     # Run the full pipeline
-    results = run_pipeline(VIDEO_PATH, OUTPUT_PATH, OPENAI_API_KEY)
+    results = run_pipeline(VIDEO_PATH, OUTPUT_PATH, HF_TOKEN)
 
     # Print kinematic summary to console
     cap = cv2.VideoCapture(VIDEO_PATH)

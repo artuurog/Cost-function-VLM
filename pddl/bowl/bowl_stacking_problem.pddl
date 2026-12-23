@@ -48,11 +48,11 @@
   ;; Goal
   ;; -----------------------------------------------------------------------
   ;; All three bowls must be stacked inside target_bowl.
-  ;; The ordering constraint in the 'release' precondition guarantees
+  ;; The ordering constraint in the 'drop' precondition guarantees
   ;; the planner will produce the sequence:
-  ;;   grasp(large) → move → release(large)
-  ;;   grasp(medium) → move → release(medium)
-  ;;   grasp(small) → move → release(small)
+  ;;   grasp(large) → move → drop(large)
+  ;;   grasp(medium) → move → drop(medium)
+  ;;   grasp(small) → move → drop(small)
   ;; -----------------------------------------------------------------------
   (:goal
     (and

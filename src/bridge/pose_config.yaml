@@ -40,8 +40,8 @@ locations:
     motion_type: MoveL
 
 # ============================================================
-# Orientation overrides applied during orient_* actions.
-# These patch the quaternion of the CURRENT robot pose in place.
+# Orientation descriptors, referenced by name in orient actions.
+# Applied by the orient skill: they replace the quaternion of the target pose.
 # ============================================================
 orientations:
   vertical_orient:

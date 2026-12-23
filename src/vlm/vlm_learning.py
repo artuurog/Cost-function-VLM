@@ -39,7 +39,7 @@ TASK_HINT: str = ""
 OBJECT_NAMES: List[str] = []
 
 # --- Planning behaviour -------------------------------------------------------
-ROBOT_SKILLSET: List[str] = ["grasp", "move", "drop", "orient"]
+ROBOT_SKILLSET: List[str] = ["grasp", "move", "drop", "orient", "gripper_open", "gripper_close"]
 
 LOCALIZE_POINTS: bool = True   
 REFINE_PLAN: bool = True     

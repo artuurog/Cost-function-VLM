@@ -118,7 +118,7 @@
   )
 
   ;; -----------------------------------------------------------------------
-  ;; Action: release
+  ;; Action: drop
   ;; -----------------------------------------------------------------------
   ;; The robot opens its gripper and deposits the item into the container
   ;; it is currently positioned above.
@@ -129,13 +129,13 @@
   ;; Effect     : item is inside the container, gripper is empty,
   ;;              robot is no longer holding the item
   ;; -----------------------------------------------------------------------
-  (:action release
+  (:action drop
     :parameters (?r - robot ?obj - item ?c - container ?loc - location)
     :precondition
       (and
         (robot-at     ?r   ?loc)   ; robot must be above / at the container
         (container-at ?c   ?loc)   ; container must be at the same location
-        (holding      ?r   ?obj)   ; robot must be holding the item to release
+        (holding      ?r   ?obj)   ; robot must be holding the item to drop
         (assigned-to  ?obj ?c)     ; item must belong to this container
       )
     :effect
