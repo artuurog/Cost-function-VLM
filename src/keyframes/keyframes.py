@@ -52,7 +52,7 @@ def parse_keyframe_table(
     """
     Returns
     -------
-    keyframes : list of (frame_idx, timestamp_ms, dominant_object, probability)
+    keyframes : list of (frame_idx, timestamp_ms, object_label, probability)
                 sorted by frame_idx (chronological order).
     """
     keyframes: List[Tuple[int, float, str, float]] = []
@@ -73,7 +73,7 @@ def parse_keyframe_table(
             if not in_table or not line:
                 continue
 
-            # Data row: rank  frame_idx  timestamp_ms  dominant_object  probability
+            # Data row: rank  frame_idx  timestamp_ms  object  probability
             tokens = line.split()
             if len(tokens) < 5:
                 continue
@@ -130,7 +130,7 @@ def _annotate(
     y0         = h - banner_h + 18
 
     line1 = f"Keyframe #{rank}  |  frame {frame_idx}  |  t = {timestamp:.1f} ms"
-    line2 = f"Dominant object: {dom_object}   P = {probability:.4f}"
+    line2 = f"Object: {dom_object}   S = {probability:.4f}"
 
     cv2.putText(out, line1, (10, y0),          font, font_scale, color, thickness, cv2.LINE_AA)
     cv2.putText(out, line2, (10, y0 + 22),     font, font_scale, (0, 220, 255), thickness, cv2.LINE_AA)

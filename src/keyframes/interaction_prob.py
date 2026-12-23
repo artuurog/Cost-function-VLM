@@ -13,6 +13,7 @@ Output
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
@@ -26,112 +27,116 @@ from scipy.signal import savgol_filter, find_peaks
 COST_FILE_PATH   = "results/cost_function.txt"
 OUTPUT_PATH      = "results/interaction_probability.txt"
 
-# Savitzky-Golay filter parameters
-SG_WINDOW_LENGTH: int = 11
-SG_POLYORDER:     int = 3
-
-MIN_PEAK_DISTANCE: int = 5
+# Savitzky-Golay filter parameters (paper, Sec. III-C)
+SG_WINDOW_LENGTH: int = 20
+SG_POLYORDER:     int = 2
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Data containers
 # ─────────────────────────────────────────────────────────────────────────────
 
 class Keyframe(NamedTuple):
-    """A selected keyframe and its associated dominant object."""
-    frame_idx:       int     # original video frame index
-    timestamp_ms:    float   # timestamp in milliseconds
-    dominant_object: str     # label of the object with highest P at this frame
-    probability:     float   # P_i*(t*) of the dominant object
+    """A selected keyframe and the object whose score peak selected it."""
+    frame_idx:    int     # original video frame index
+    timestamp_ms: float   # timestamp in milliseconds
+    object_label: str     # object i* whose smoothed score generated the peak
+    probability:  float   # smoothed score S~_i*(t*); 1.0 when N = 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Cost file parser
 # ─────────────────────────────────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class HandCostHistory:
+    """Total costs J_{i,m}(t) of one hand track m, read from the cost file."""
+    J:        Dict[str, np.ndarray]   # object label -> (T,)
+    detected: np.ndarray              # (T,) bool: hand m detected in frame t
+
+
 def parse_cost_file(
     path: str,
-) -> Tuple[List[str], np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+) -> Tuple[List[str], np.ndarray, np.ndarray, List[HandCostHistory]]:
     """
     Read the cost_function.txt file produced by cost_function.py.
+
+    Columns are located by the names in each block's column header, so the
+    file may hold one or two hand tracks (h1_*, h2_*).
 
     Returns
     -------
     obj_labels   : list of object label strings, length N
     frame_indices: integer array, shape (T,)
     timestamps   : float array of timestamps in ms, shape (T,)
-    J            : dict[label -> 1-D float array of shape (T,)]
-                   total cost time-history per object
+    hands        : one HandCostHistory per hand track
     """
-    obj_labels:   List[str]              = []
-    frame_idx_by_obj: Dict[str, List[int]]   = {}
-    ts_by_obj:        Dict[str, List[float]] = {}
-    J_by_obj:         Dict[str, List[float]] = {}
-
+    columns: Optional[List[str]] = None
+    rows_by_obj: Dict[str, List[List[float]]] = {}
     current_label: Optional[str] = None
 
-    with open(path, "r") as fh:
-        for raw in fh:
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
             line = raw.strip()
             if not line:
                 continue
 
-            # ── Object block header ───────────────────────────────────────────
-            # Looks like:  # OBJECT: red_block
-            m = re.match(r"^#\s*OBJECT:\s*(.+)$", line)
-            if m:
+            # Object block header, e.g. "# OBJECT: red_block"
+            if m := re.match(r"^#\s*OBJECT:\s*(.+)$", line):
                 current_label = m.group(1).strip()
-                if current_label not in obj_labels:
-                    obj_labels.append(current_label)
-                    frame_idx_by_obj[current_label] = []
-                    ts_by_obj[current_label]        = []
-                    J_by_obj[current_label]         = []
+                rows_by_obj[current_label] = []
                 continue
 
-            # Skip all other comment / column-header lines
             if line.startswith("#"):
+                header = line.lstrip("#").split()
+                if header[:1] == ["frame_idx"]:
+                    columns = header
                 continue
 
-            # ── Data row ──────────────────────────────────────────────────────
-            # Columns: frame_idx  timestamp_ms  phi_d  phi_v  phi_dir  phi_obj
-            #          phi_comp  phi_enc  phi_couple  J
-            if current_label is None:
-                continue
-            tokens = line.split()
-            if len(tokens) < 10:
-                continue
-            try:
-                fidx = int(tokens[0])
-                ts   = float(tokens[1])
-                j    = float(tokens[9])        # column index 9 = J
-            except ValueError:
-                continue
+            if current_label is None or columns is None:
+                raise ValueError(f"{path}:{lineno}: data row outside an object block")
+            values = [float(v) for v in line.split()]
+            if len(values) != len(columns):
+                raise ValueError(
+                    f"{path}:{lineno}: {len(values)} values for {len(columns)} columns"
+                )
+            rows_by_obj[current_label].append(values)
 
-            frame_idx_by_obj[current_label].append(fidx)
-            ts_by_obj[current_label].append(ts)
-            J_by_obj[current_label].append(j)
-
-    if not obj_labels:
+    if not rows_by_obj or columns is None:
         raise RuntimeError(f"No object blocks found in '{path}'.")
 
-    # Verify all objects have the same number of frames
-    lengths = {lb: len(J_by_obj[lb]) for lb in obj_labels}
-    T = list(lengths.values())[0]
-    for lb, n in lengths.items():
-        if n != T:
+    tables = {lb: np.array(rows, dtype=np.float64) for lb, rows in rows_by_obj.items()}
+    T = len(next(iter(tables.values())))
+    for lb, table in tables.items():
+        if len(table) != T:
             raise RuntimeError(
-                f"Object '{lb}' has {n} frames but expected {T}. "
+                f"Object '{lb}' has {len(table)} frames but expected {T}. "
                 "Cost file may be corrupted."
             )
 
-    frame_indices = np.array(frame_idx_by_obj[obj_labels[0]], dtype=np.int64)
-    timestamps    = np.array(ts_by_obj[obj_labels[0]],        dtype=np.float64)
-    J = {lb: np.array(J_by_obj[lb], dtype=np.float64) for lb in obj_labels}
+    col = {name: k for k, name in enumerate(columns)}
+    num_tracks = sum(1 for name in columns if re.fullmatch(r"h\d+_J", name))
+    if num_tracks == 0:
+        raise ValueError(
+            f"'{path}' has no h<m>_J column; regenerate it with cost_function.py."
+        )
+
+    first = next(iter(tables.values()))
+    frame_indices = first[:, col["frame_idx"]].astype(np.int64)
+    timestamps    = first[:, col["timestamp_ms"]]
+    hands = [
+        HandCostHistory(
+            J={lb: table[:, col[f"h{m}_J"]] for lb, table in tables.items()},
+            detected=first[:, col[f"h{m}_detected"]] > 0.5,
+        )
+        for m in range(1, num_tracks + 1)
+    ]
+    obj_labels = list(tables)
 
     print(f"[Parser] Loaded costs for {len(obj_labels)} object(s), "
-          f"{T} frames each.")
+          f"{T} frames each, {num_tracks} hand track(s).")
     print(f"[Parser] Objects: {obj_labels}")
 
-    return obj_labels, frame_indices, timestamps, J
+    return obj_labels, frame_indices, timestamps, hands
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -140,6 +145,8 @@ def parse_cost_file(
 
 def compute_temperature(J_i: np.ndarray, N: int) -> float:
     """
+    tau_i = sigma_Ji * sqrt(N) / 2  (Eq. 13), with sigma_Ji the temporal
+    standard deviation of J_i(t).
 
     Parameters
     ----------
@@ -151,7 +158,7 @@ def compute_temperature(J_i: np.ndarray, N: int) -> float:
     tau_i : temperature scalar (> 0)
     """
     sigma = float(np.std(J_i, ddof=0))
-    tau   = sigma / np.sqrt(max(N, 2) / 2.0)
+    tau   = sigma * np.sqrt(N) / 2.0
     # Guard against degenerate (constant) cost signals
     return max(tau, 1e-9)
 
@@ -196,130 +203,99 @@ def softmax_probability(
     return P
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Savitzky-Golay smoothing
-# ─────────────────────────────────────────────────────────────────────────────
-
-def smooth_probability(
-    P:             np.ndarray,
-    window_length: int = SG_WINDOW_LENGTH,
-    polyorder:     int = SG_POLYORDER,
-) -> np.ndarray:
+def interaction_scores(
+    hands:      List[HandCostHistory],
+    obj_labels: List[str],
+) -> Dict[str, np.ndarray]:
     """
-    Parameters
-    ----------
-    P             : raw probability array, shape (T,)
-    window_length : SG filter window (must be odd, > polyorder)
-    polyorder     : SG polynomial order
+    Object-wise interaction score S_i(t).
 
-    Returns
-    -------
-    P_smooth : smoothed probability array, shape (T,)
-               clipped to [0, 1] to correct for filter edge artefacts.
+    One hand track: S_i(t) is the softmax score of Eq. 12.
+    Two hand tracks: S_i(t) = max_m S_{i,m}(t)  (Eq. 14), where S_{i,m} is the
+    softmax score of hand m alone and S_{i,m}(t) = 0 when hand m is not
+    detected at frame t.
     """
-    T = len(P)
-    # Ensure window_length is valid
-    wl = min(window_length, T)
-    if wl % 2 == 0:
-        wl -= 1                     # must be odd
-    wl = max(wl, polyorder + 2)     # must exceed polynomial order
+    per_hand = []
+    for m, hand in enumerate(hands, start=1):
+        print(f"  Hand track {m}:")
+        per_hand.append(softmax_probability(hand.J, obj_labels))
 
-    P_smooth = savgol_filter(P, window_length=wl, polyorder=polyorder)
-    return np.clip(P_smooth, 0.0, 1.0)
+    if len(hands) == 1:
+        return per_hand[0]
+
+    return {
+        lb: np.max(
+            [np.where(hand.detected, S[lb], 0.0) for hand, S in zip(hands, per_hand)],
+            axis=0,
+        )
+        for lb in obj_labels
+    }
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Peak detection + statistical threshold
-# ─────────────────────────────────────────────────────────────────────────────
-
-def detect_interaction_peaks(
-    P_smooth:          np.ndarray,
-    min_peak_distance: int = MIN_PEAK_DISTANCE,
-) -> Tuple[np.ndarray, float]:
+def single_object_cost(hands: List[HandCostHistory], label: str) -> np.ndarray:
     """
-    Parameters
-    ----------
-    P_smooth          : smoothed probability array, shape (T,)
-    min_peak_distance : minimum separation between two consecutive peaks
-                        (frames); maps to the `distance` parameter of
-                        scipy.signal.find_peaks.
+    J_1(t) for the N = 1 case, where the softmax gives S_1(t) = 1 and cannot
+    discriminate frames.
 
-    Returns
-    -------
-    peak_indices : integer array of retained peak positions in [0, T)
-    threshold    : the P90 value used for filtering
+    With two hand tracks, J_1(t) is the lowest cost among the hands detected at
+    frame t (the counterpart of the max in Eq. 14); on frames where no hand is
+    detected, the lowest cost over all tracks is used.
     """
-    #raw peak detection
-    raw_peaks, _ = find_peaks(
-        P_smooth,
-        distance=min_peak_distance,
-    )
-
-    if len(raw_peaks) == 0:
-        return np.array([], dtype=np.int64), 0.0
-
-    # statistical threshold: P90 of the smoothed signal
-    threshold = float(np.percentile(P_smooth, 90))
-
-    # Keep only peaks above the threshold
-    filtered = raw_peaks[P_smooth[raw_peaks] > threshold]
-
-    return filtered.astype(np.int64), threshold
+    costs    = np.stack([hand.J[label] for hand in hands])
+    detected = np.stack([hand.detected for hand in hands])
+    lowest_detected = np.where(detected, costs, np.inf).min(axis=0)
+    return np.where(detected.any(axis=0), lowest_detected, costs.min(axis=0))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Dominant object selection and keyframe aggregation
+# Savitzky-Golay smoothing and peak selection
 # ─────────────────────────────────────────────────────────────────────────────
+
+def smooth(signal: np.ndarray) -> np.ndarray:
+    """Savitzky-Golay filter, window 20 frames and polynomial order 2 [29]."""
+    window = min(SG_WINDOW_LENGTH, len(signal))
+    return savgol_filter(signal, window_length=window, polyorder=SG_POLYORDER)
+
+
+def retained_peaks(signal: np.ndarray) -> Tuple[np.ndarray, float]:
+    """
+    Local maxima of *signal* strictly above its 90th percentile. No minimum
+    distance between peaks is imposed.
+
+    Returns the retained peak indices and the threshold.
+    """
+    threshold = float(np.percentile(signal, 90))
+    peaks, _ = find_peaks(signal)
+    return peaks[signal[peaks] > threshold].astype(np.int64), threshold
+
 
 def select_keyframes(
-    P:            Dict[str, np.ndarray],
-    P_smooth:     Dict[str, np.ndarray],
-    obj_labels:   List[str],
+    peaks:         Dict[str, np.ndarray],
+    scores:        Dict[str, np.ndarray],
     frame_indices: np.ndarray,
-    timestamps:   np.ndarray,
-    peak_indices_per_obj: Dict[str, np.ndarray],
+    timestamps:    np.ndarray,
 ) -> List[Keyframe]:
     """
-    Parameters
-    ----------
-    P                    : raw probability dict[label -> (T,)]
-    P_smooth             : smoothed probability dict[label -> (T,)]
-    obj_labels           : ordered list of object labels
-    frame_indices        : original video frame indices, shape (T,)
-    timestamps           : timestamps in ms, shape (T,)
-    peak_indices_per_obj : dict[label -> peak index array (indices into T)]
+    One keyframe per retained peak, labelled with the object whose signal
+    produced the peak. Peaks of different objects at the same frame are kept
+    as separate candidate events (no duplicate suppression or merging).
 
-    Returns
-    -------
-    keyframes : chronologically sorted list of Keyframe namedtuples
+    peaks  : object label -> retained peak indices into the T frames
+    scores : object label -> smoothed score S~_i(t), shape (T,)
+
+    Returns the keyframes in chronological order.
     """
-    # Collect all candidate time positions across all objects
-    candidate_set: set = set()
-    for peaks in peak_indices_per_obj.values():
-        candidate_set.update(peaks.tolist())
-
-    # Build interaction probability matrix  (N, T)
-    P_smooth_matrix = np.stack(
-        [P_smooth[lb] for lb in obj_labels], axis=0
-    )  # (N, T)
-
-    keyframes: List[Keyframe] = []
-    for t_idx in sorted(candidate_set):
-        # Dominant object = argmax over smoothed P at this frame
-        i_star      = int(np.argmax(P_smooth_matrix[:, t_idx]))
-        dominant_lb = obj_labels[i_star]
-        prob_val    = float(P_smooth_matrix[i_star, t_idx])
-
-        keyframes.append(Keyframe(
-            frame_idx       = int(frame_indices[t_idx]),
-            timestamp_ms    = float(timestamps[t_idx]),
-            dominant_object = dominant_lb,
-            probability     = prob_val,
-        ))
-
-    # Sort chronologically
-    keyframes.sort(key=lambda kf: kf.frame_idx)
-
+    keyframes = [
+        Keyframe(
+            frame_idx    = int(frame_indices[t]),
+            timestamp_ms = float(timestamps[t]),
+            object_label = label,
+            probability  = float(scores[label][t]),
+        )
+        for label, label_peaks in peaks.items()
+        for t in label_peaks
+    ]
+    keyframes.sort(key=lambda kf: (kf.frame_idx, kf.object_label))
     return keyframes
 
 
@@ -328,23 +304,27 @@ def select_keyframes(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def save_probability_results(
-    output_path:  str,
-    obj_labels:   List[str],
+    output_path:   str,
+    obj_labels:    List[str],
     frame_indices: np.ndarray,
-    timestamps:   np.ndarray,
-    P_raw:        Dict[str, np.ndarray],
-    P_smooth:     Dict[str, np.ndarray],
-    thresholds:   Dict[str, float],
-    keyframes:    List[Keyframe],
+    timestamps:    np.ndarray,
+    signal_name:   str,
+    raw:           Dict[str, np.ndarray],
+    smoothed:      Dict[str, np.ndarray],
+    thresholds:    Dict[str, str],
+    keyframes:     List[Keyframe],
 ) -> None:
     """
     File structure
     --------------
     [Header]
-    [Per-object probability block]   — one block per tracked object
-        Columns: frame_idx  timestamp_ms  P_raw  P_smooth
+    [Per-object block]   — one block per tracked object
+        Columns: frame_idx  timestamp_ms  <signal>_raw  <signal>_smooth
+        where <signal> is P (score S_i, N >= 2) or J (cost J_1, N = 1)
     [Keyframe table]
-        Columns: keyframe_rank  frame_idx  timestamp_ms  dominant_object  probability
+        Columns: rank  frame_idx  timestamp_ms  object  probability
+
+    thresholds : object label -> description of the peak threshold used
     """
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     T   = len(frame_indices)
@@ -353,7 +333,16 @@ def save_probability_results(
     def _f(x: float) -> str:
         return f"{x:{COL}.6f}"
 
-    with open(output_path, "w") as fh:
+    if signal_name == "P":
+        method = ["Temperature-scaled softmax       S_i(t)   (Eqs. 12-14)",
+                  "Savitzky-Golay smoothing         S~_i(t)",
+                  "Local maxima above P90 of S~_i(t), per object"]
+    else:
+        method = ["Single object (N = 1): softmax bypassed, cost J_1(t)",
+                  "Savitzky-Golay smoothing         J~_1(t)",
+                  "Local minima below P10 of J~_1(t)"]
+
+    with open(output_path, "w", encoding="utf-8") as fh:
 
         # ── File header ───────────────────────────────────────────────────────
         fh.write("# ============================================================\n")
@@ -365,31 +354,26 @@ def save_probability_results(
         fh.write(f"# Keyframes found : {len(keyframes)}\n")
         fh.write("#\n")
         fh.write("# Method:\n")
-        fh.write("#   1. Temperature-scaled softmax  P_i(t)\n")
-        fh.write("#   2. Savitzky-Golay smoothing     P~_i(t)\n")
-        fh.write("#   3. Local maximum detection\n")
-        fh.write("#   4. P90 statistical threshold\n")
-        fh.write("#   5. Dominant-object selection    i*(t*)\n")
+        for step, text in enumerate(method, start=1):
+            fh.write(f"#   {step}. {text}\n")
         fh.write("# ============================================================\n\n")
 
-        # ── Per-object probability blocks ─────────────────────────────────────
+        # ── Per-object blocks ─────────────────────────────────────────────────
         for lb in obj_labels:
             fh.write(f"# {'=' * 58}\n")
             fh.write(f"# OBJECT: {lb}\n")
-            fh.write(f"#   P90 threshold used for peak filtering: "
-                     f"{thresholds[lb]:.6f}\n")
+            fh.write(f"#   Peak threshold: {thresholds[lb]}\n")
             fh.write(f"# {'=' * 58}\n")
 
-            # Column header
-            cols = ["frame_idx", "timestamp_ms", "P_raw", "P_smooth"]
+            cols = ["frame_idx", "timestamp_ms", f"{signal_name}_raw", f"{signal_name}_smooth"]
             fh.write("#" + "".join(f"{c:>{COL}}" for c in cols) + "\n")
 
             for t in range(T):
                 row = [
                     f"{frame_indices[t]:{COL}d}",
                     f"{timestamps[t]:{COL}.3f}",
-                    _f(P_raw[lb][t]),
-                    _f(P_smooth[lb][t]),
+                    _f(raw[lb][t]),
+                    _f(smoothed[lb][t]),
                 ]
                 fh.write(" ".join(row) + "\n")
 
@@ -398,12 +382,11 @@ def save_probability_results(
         # ── Keyframe table ────────────────────────────────────────────────────
         fh.write("# ============================================================\n")
         fh.write("# KEYFRAME TABLE\n")
-        fh.write("#   Each row = one extracted keyframe (local probability max)\n")
-        fh.write("#   dominant_object = object i* with highest P~_i at that frame\n")
+        fh.write("#   Each row = one retained peak; object = object i* whose\n")
+        fh.write("#   smoothed signal generated the peak\n")
         fh.write("# ============================================================\n")
 
-        kf_cols = ["rank", "frame_idx", "timestamp_ms",
-                   "dominant_object", "probability"]
+        kf_cols = ["rank", "frame_idx", "timestamp_ms", "object", "probability"]
         fh.write("#" + "".join(f"{c:>{COL}}" for c in kf_cols) + "\n")
 
         for rank, kf in enumerate(keyframes, start=1):
@@ -411,7 +394,7 @@ def save_probability_results(
                 f"{rank:{COL}d}",
                 f"{kf.frame_idx:{COL}d}",
                 f"{kf.timestamp_ms:{COL}.3f}",
-                f"{kf.dominant_object:>{COL}s}",
+                f"{kf.object_label:>{COL}s}",
                 _f(kf.probability),
             ]
             fh.write(" ".join(row) + "\n")
@@ -419,12 +402,18 @@ def save_probability_results(
     print(f"[Writer] Probability results saved to '{output_path}'")
 
 
-
 def compute_interaction_probability(
     cost_path:   str = COST_FILE_PATH,
     output_path: str = OUTPUT_PATH,
 ) -> Tuple[Dict[str, np.ndarray], List[Keyframe]]:
     """
+    Keyframe extraction (Sec. III-C).
+
+    N >= 2 objects: smooth each object's interaction score S_i(t) and keep its
+    local maxima above the 90th percentile of the smoothed score.
+    N = 1 object:   S_1(t) = 1 carries no information, so smooth the cost
+    J_1(t) instead and keep its local minima below the 10th percentile.
+
     Parameters
     ----------
     cost_path   : path to the cost_function.txt file
@@ -432,66 +421,58 @@ def compute_interaction_probability(
 
     Returns
     -------
-    P_smooth  : dict[label -> smoothed probability array shape (T,)]
+    smoothed  : dict[label -> smoothed signal, shape (T,)]: S~_i, or J~_1 when N = 1
     keyframes : chronologically ordered list of Keyframe namedtuples
     """
-
-    # ── Parse costs ───────────────────────────────────────────────────
     print("\n" + "=" * 60)
     print("  Parse cost file")
     print("=" * 60)
-    obj_labels, frame_indices, timestamps, J = parse_cost_file(cost_path)
+    obj_labels, frame_indices, timestamps, hands = parse_cost_file(cost_path)
 
-    # ── Temperature-scaled softmax ────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("  Temperature-scaled softmax  [Eq. 13-14]")
-    print("=" * 60)
-    P_raw = softmax_probability(J, obj_labels)
+    peaks:      Dict[str, np.ndarray] = {}
+    thresholds: Dict[str, str]        = {}
 
-    # ── Savitzky-Golay smoothing ──────────────────────────────────────
+    if len(obj_labels) >= 2:
+        print("\n" + "=" * 60)
+        print("  Temperature-scaled softmax  [Eqs. 12-14]")
+        print("=" * 60)
+        signal_name = "P"
+        raw      = interaction_scores(hands, obj_labels)
+        smoothed = {lb: np.clip(smooth(raw[lb]), 0.0, 1.0) for lb in obj_labels}
+        scores   = smoothed
+        for lb in obj_labels:
+            peaks[lb], threshold = retained_peaks(smoothed[lb])
+            thresholds[lb] = f"P90 of smoothed score = {threshold:.6f}"
+    else:
+        (label,) = obj_labels
+        print(f"\n[N=1]  Only '{label}' is tracked: softmax bypassed, "
+              "keyframes at local minima of the smoothed cost J_1(t).")
+        signal_name = "J"
+        raw      = {label: single_object_cost(hands, label)}
+        smoothed = {label: smooth(raw[label])}
+        scores   = {label: np.ones(len(frame_indices))}    # S_1(t) = 1
+        # Local minima of J~ below its P10 = local maxima of -J~ above its P90.
+        peaks[label], negated_threshold = retained_peaks(-smoothed[label])
+        thresholds[label] = f"P10 of smoothed cost = {-negated_threshold:.6f}"
+
     print("\n" + "=" * 60)
-    print("  Savitzky-Golay smoothing")
+    print(f"  Savitzky-Golay smoothing (window={SG_WINDOW_LENGTH}, order={SG_POLYORDER})"
+          " and peak selection")
     print("=" * 60)
-    P_smooth: Dict[str, np.ndarray] = {}
     for lb in obj_labels:
-        P_smooth[lb] = smooth_probability(P_raw[lb])
-        print(f"  {lb:<30s}  window={SG_WINDOW_LENGTH}  poly={SG_POLYORDER}")
+        print(f"  {lb:<30s}  {thresholds[lb]}  peaks={len(peaks[lb])}"
+              + (f"  @ frames {frame_indices[peaks[lb]].tolist()}" if len(peaks[lb]) else ""))
 
-    # ── Peak detection + statistical threshold ─────────────────────
-    print("\n" + "=" * 60)
-    print("  Peak detection + P90 threshold")
-    print("=" * 60)
-    peak_indices_per_obj: Dict[str, np.ndarray] = {}
-    thresholds:           Dict[str, float]       = {}
+    keyframes = select_keyframes(peaks, scores, frame_indices, timestamps)
 
-    for lb in obj_labels:
-        peaks, thr = detect_interaction_peaks(P_smooth[lb])
-        peak_indices_per_obj[lb] = peaks
-        thresholds[lb]           = thr
-        print(f"  {lb:<30s}  threshold={thr:.4f}  peaks={len(peaks)}"
-              + (f"  @ frames {frame_indices[peaks].tolist()}" if len(peaks) else ""))
-
-    # ── Dominant object selection → keyframes ─────────────────────────
-    print("\n" + "=" * 60)
-    print("  Dominant object selection  →  keyframes")
-    print("=" * 60)
-    keyframes = select_keyframes(
-        P_raw, P_smooth, obj_labels,
-        frame_indices, timestamps,
-        peak_indices_per_obj,
-    )
-
-    # ── Save results ──────────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("  Save results")
-    print("=" * 60)
     save_probability_results(
         output_path   = output_path,
         obj_labels    = obj_labels,
         frame_indices = frame_indices,
         timestamps    = timestamps,
-        P_raw         = P_raw,
-        P_smooth      = P_smooth,
+        signal_name   = signal_name,
+        raw           = raw,
+        smoothed      = smoothed,
         thresholds    = thresholds,
         keyframes     = keyframes,
     )
@@ -501,16 +482,18 @@ def compute_interaction_probability(
     print("  KEYFRAME SUMMARY")
     print("=" * 60)
     print(f"  {'Rank':>5}  {'Frame':>7}  {'Time (ms)':>12}  "
-          f"{'Dominant object':<30}  {'P̃':>8}")
+          f"{'Object':<30}  {'S̃':>8}")
     print("  " + "-" * 68)
     for rank, kf in enumerate(keyframes, start=1):
         print(f"  {rank:>5}  {kf.frame_idx:>7}  {kf.timestamp_ms:>12.1f}  "
-              f"{kf.dominant_object:<30}  {kf.probability:>8.4f}")
+              f"{kf.object_label:<30}  {kf.probability:>8.4f}")
 
     print(f"\n  Total keyframes extracted: {len(keyframes)}")
+    if not keyframes:
+        print("  No peak retained: acquire a new demonstration video and restart.")
     print("=" * 60)
 
-    return P_smooth, keyframes
+    return smoothed, keyframes
 
 
 

@@ -20,10 +20,12 @@ from utils import (
     extract_first_frame,
     # VLM
     list_objects_vlm,
-    # Detection & tracking
+    # Detection, segmentation & tracking
     detect_objects_dino,
     MultiObjectTracker,
     HandTracker,
+    Sam2Segmenter,
+    apply_masks,
     # Kinematics
     compute_relative_distance,
     compute_relative_velocity,
@@ -47,6 +49,9 @@ VLM_MODEL      = "Molmo2"     # model used for object listing
 DINO_THRESHOLD  = 0.30         # detection confidence threshold
 REDETECT_EVERY  = 30           # re-run DINO every N frames (0 = disabled)
 
+# SAM 2 segmentation of objects and hands (masks feed the enclosure cost)
+SAM2_MODEL      = "facebook/sam2.1-hiera-small"
+
 # MediaPipe hand tracking settings
 MAX_HANDS               = 2
 HAND_DETECT_CONFIDENCE  = 0.5
@@ -62,12 +67,14 @@ SKIP_FRAMES  = 0        # set > 0 to subsample (e.g. 1 = analyze every other fra
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _annotate_frame(
-    frame:   np.ndarray,
-    hands:   list,   # list[HandData]
-    objects: dict,   # dict[str, ObjectData]
+    frame:        np.ndarray,
+    hands:        list,   # list[HandData]
+    objects:      list,   # list[ObjectData]
+    object_masks: dict,   # dict[str, np.ndarray]  boolean SAM2 masks
 ) -> np.ndarray:
     """
-    Draw hand keypoints/bboxes and object bboxes/centroids on a copy of the frame.
+    Draw hand keypoints/bboxes, object bboxes/centroids and object masks on a
+    copy of the frame.
 
     Color coding:
       Right hand  →  green  (0, 255, 127)
@@ -106,26 +113,19 @@ def _annotate_frame(
         cv2.drawMarker(out, tuple(c), color, cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
 
     # ── Objects ───────────────────────────────────────────────────────────────
-    for label, obj in objects.items():
+    for obj in objects:
         x1, y1, x2, y2 = obj.bbox
         cv2.rectangle(out, (x1, y1), (x2, y2), OBJ_COLOR, 2)
         c = obj.centroid.astype(int)
         cv2.circle(out, tuple(c), 5, OBJ_COLOR, -1)
         cv2.putText(
-            out, label, (x1, max(0, y1 - 6)),
+            out, obj.label, (x1, max(0, y1 - 6)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.45, OBJ_COLOR, 1, cv2.LINE_AA,
         )
 
-        # Overlay segmentation mask with transparency when available
-        if obj.mask is not None:
-            overlay        = out.copy()
-            colored_mask   = np.zeros_like(frame)
-            colored_mask[:, :] = OBJ_COLOR
-            overlay[obj.mask == 255] = (
-                overlay[obj.mask == 255] * 0.6 +
-                colored_mask[obj.mask == 255] * 0.4
-            ).astype(np.uint8)
-            out = overlay
+        # Overlay the segmentation mask with transparency
+        mask = object_masks[obj.label]
+        out[mask] = (out[mask] * 0.6 + np.array(OBJ_COLOR) * 0.4).astype(np.uint8)
 
     return out
 
@@ -196,6 +196,7 @@ def run_pipeline(
         min_detection_confidence=HAND_DETECT_CONFIDENCE,
         min_tracking_confidence=HAND_TRACK_CONFIDENCE,
     )
+    segmenter = Sam2Segmenter(SAM2_MODEL)
 
     # ─── STEP 5 — Frame-by-frame processing ──────────────────────────────────
     print("\n" + "=" * 60)
@@ -226,9 +227,11 @@ def run_pipeline(
             hands = hand_tracker.detect(frame_bgr)
 
             # Object tracking (CSRT + optional DINO re-detection)
-            # Returns dict[str, ObjectData]; convert to list for FrameResult
-            objects_dict = obj_tracker.update(frame_bgr)
-            objects_list = list(objects_dict.values())
+            boxes = obj_tracker.update(frame_bgr)
+
+            # SAM2 masks -> object mask areas and hand-object mask overlaps
+            object_masks, hand_masks = segmenter.segment(frame_bgr, boxes, hands)
+            objects_list, hands = apply_masks(boxes, hands, object_masks, hand_masks)
 
             # Store aggregated frame result
             fr = FrameResult(
@@ -248,7 +251,7 @@ def run_pipeline(
 
             # Optional live display
             if DISPLAY:
-                annotated = _annotate_frame(frame_bgr, hands, objects_dict)
+                annotated = _annotate_frame(frame_bgr, hands, objects_list, object_masks)
                 cv2.imshow("Track Combined  (press Q to quit)", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     print("[INFO]  User interrupted (Q key).")

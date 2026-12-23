@@ -1,6 +1,6 @@
 import base64
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -33,11 +33,15 @@ class HandData:
     handedness : "Left" or "Right"
     keypoints  : (21, 2) float32 array of pixel coordinates
     bbox       : (x1, y1, x2, y2) bounding box in pixels
+    overlap    : object label -> |M_h ∩ M_oi|, the pixel overlap between the
+                 SAM2 masks of this hand and of each object; filled in after
+                 segmentation (empty until then)
     """
 
     handedness: str
     keypoints:  np.ndarray   # shape (21, 2)
     bbox:       tuple        # (x1, y1, x2, y2)
+    overlap:    dict[str, int] = field(default_factory=dict)
 
     @property
     def wrist(self) -> np.ndarray:
@@ -46,9 +50,14 @@ class HandData:
 
     @property
     def centroid(self) -> np.ndarray:
-        """Bounding-box center, shape (2,)."""
+        """
+        Hand position p_h(t): arithmetic mean of the 21 landmarks and the
+        bounding-box center (Sec. III-A), shape (2,). Averaging over all
+        located points keeps the estimate stable under partial occlusion.
+        """
         x1, y1, x2, y2 = self.bbox
-        return np.array([(x1 + x2) / 2, (y1 + y2) / 2], dtype=np.float32)
+        bbox_center = np.array([(x1 + x2) / 2, (y1 + y2) / 2], dtype=np.float32)
+        return np.vstack([self.keypoints, bbox_center]).mean(axis=0)
 
     @property
     def fingertips(self) -> np.ndarray:
@@ -57,7 +66,7 @@ class HandData:
 
     def hand_spread(self) -> float:
         """
-        R(t): mean distance of each keypoint from the wrist (Eq. 6 of the paper).
+        R(t): mean distance of each keypoint from the wrist (Eq. 5 of the paper).
         Measures how open the hand is.
         """
         dists = np.linalg.norm(self.keypoints[1:] - self.wrist, axis=1)
@@ -72,16 +81,15 @@ class ObjectData:
     Attributes
     ----------
     label    : text label assigned by the VLM
-    centroid : (cx, cy) pixel position, shape (2,)
+    centroid : (cx, cy) pixel position, shape (2,): the detection center
     bbox     : (x1, y1, x2, y2) bounding box in pixels
-    mask     : binary segmentation mask (H, W), dtype uint8, values 0/255
-               None if the mask could not be computed
+    area     : |M_oi|, pixel area of the object's SAM2 segmentation mask
     """
 
     label:    str
     centroid: np.ndarray     # shape (2,)
     bbox:     tuple          # (x1, y1, x2, y2)
-    mask:     np.ndarray     # shape (H, W), uint8, may be None
+    area:     int
 
 
 @dataclass
@@ -299,7 +307,7 @@ def detect_objects_dino(
     results = _DINO_PROCESSOR.post_process_grounded_object_detection(
         outputs,
         inputs.input_ids,
-        box_threshold=threshold,
+        threshold=threshold,
         text_threshold=threshold,
         target_sizes=[(h, w)],
     )[0]
@@ -347,59 +355,138 @@ def _match_label(detected: str, candidates: list[str]) -> str | None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Segmentation mask
+# Segmentation  (SAM 2)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _make_bbox_mask(frame: np.ndarray, bbox_xyxy: tuple) -> np.ndarray:
+# Wrist and finger-base landmarks used as positive SAM2 points for the hand.
+# Fingertips are left out: during a grasp they lie on the object and would
+# pull the object into the hand mask.
+HAND_PROMPT_LANDMARKS = [0, 5, 9, 13, 17]
+
+
+class Sam2Segmenter:
     """
-    Generate a binary segmentation mask for an object given its bounding box.
+    SAM 2 image segmentation of the tracked objects and hands in one frame.
+
+    The image is encoded once per frame. Each object is prompted with its box
+    and its detection center (the detection centers guide the segmentation);
+    each hand with its box and the HAND_PROMPT_LANDMARKS points.
 
     Parameters
     ----------
-    frame     : BGR frame
-    bbox_xyxy : (x1, y1, x2, y2) integer bounding box
-
-    Returns
-    -------
-    mask : uint8 array (H, W), values 0 or 255
+    model_id : HuggingFace id of a SAM 2 checkpoint, e.g. "facebook/sam2.1-hiera-small"
     """
-    h, w    = frame.shape[:2]
-    x1, y1, x2, y2 = [int(v) for v in bbox_xyxy]
 
-    # Clamp to frame boundaries
-    x1 = max(0, x1);  y1 = max(0, y1)
-    x2 = min(w, x2);  y2 = min(h, y2)
-    bw = x2 - x1
-    bh = y2 - y1
+    def __init__(self, model_id: str):
+        import torch
+        from transformers import Sam2Model, Sam2Processor
 
-    # GrabCut requires a minimum region size to be meaningful
-    if bw < 10 or bh < 10:
-        mask = np.zeros((h, w), dtype=np.uint8)
-        mask[y1:y2, x1:x2] = 255
-        return mask
+        self._torch     = torch
+        self._device    = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"[SAM2]  Loading '{model_id}' on {self._device} ...")
+        self._processor = Sam2Processor.from_pretrained(model_id)
+        self._model     = Sam2Model.from_pretrained(model_id).to(self._device).eval()
 
-    try:
-        gc_mask   = np.zeros((h, w), dtype=np.uint8)
-        bgd_model = np.zeros((1, 65), dtype=np.float64)
-        fgd_model = np.zeros((1, 65), dtype=np.float64)
-        cv2.grabCut(
-            frame, gc_mask, (x1, y1, bw, bh),
-            bgd_model, fgd_model,
-            iterCount=5,
-            mode=cv2.GC_INIT_WITH_RECT,
+    def segment(
+        self,
+        frame_bgr: np.ndarray,
+        boxes:     dict[str, tuple],
+        hands:     list[HandData],
+    ) -> tuple[dict[str, np.ndarray], list[np.ndarray]]:
+        """
+        Parameters
+        ----------
+        frame_bgr : BGR frame
+        boxes     : object label -> (x1, y1, x2, y2)
+        hands     : hands detected in the frame
+
+        Returns
+        -------
+        object_masks : object label -> boolean mask (H, W)
+        hand_masks   : one boolean mask (H, W) per hand, in the order of *hands*
+        """
+        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        pixel_values = self._processor(images=image, return_tensors="pt")["pixel_values"]
+        with self._torch.no_grad():
+            embeddings = self._model.get_image_embeddings(pixel_values.to(self._device))
+
+        labels = list(boxes)
+        object_masks = self._decode(
+            image, embeddings,
+            boxes=[list(boxes[lb]) for lb in labels],
+            points=[[_box_center(boxes[lb])] for lb in labels],
         )
-        binary = np.where(
-            (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
-            np.uint8(255),
-            np.uint8(0),
-        )
-        return binary
+        hand_masks = self._decode(
+            image, embeddings,
+            boxes=[list(hand.bbox) for hand in hands],
+            points=[hand.keypoints[HAND_PROMPT_LANDMARKS].tolist() for hand in hands],
+        ) if hands else []
+        return dict(zip(labels, object_masks)), hand_masks
 
-    except cv2.error:
-        # Fallback: simple rectangular mask
-        mask = np.zeros((h, w), dtype=np.uint8)
-        mask[y1:y2, x1:x2] = 255
-        return mask
+    def _decode(
+        self,
+        image:      Image.Image,
+        embeddings: list,
+        boxes:      list[list[float]],
+        points:     list[list[list[float]]],
+    ) -> list[np.ndarray]:
+        """One mask per prompt (box plus positive points), from shared image embeddings."""
+        inputs = self._processor(
+            images=image,
+            input_boxes=[boxes],
+            input_points=[points],
+            input_labels=[[[1] * len(p) for p in points]],
+            return_tensors="pt",
+        ).to(self._device)
+        with self._torch.no_grad():
+            outputs = self._model(
+                image_embeddings=embeddings,
+                input_boxes=inputs["input_boxes"],
+                input_points=inputs["input_points"],
+                input_labels=inputs["input_labels"],
+                multimask_output=False,
+            )
+        masks = self._processor.post_process_masks(
+            outputs.pred_masks.cpu(), inputs["original_sizes"]
+        )[0]                                         # (prompts, 1, H, W) bool
+        return [m[0].numpy() for m in masks]
+
+
+def _box_center(box: tuple) -> list[float]:
+    x1, y1, x2, y2 = box
+    return [(x1 + x2) / 2, (y1 + y2) / 2]
+
+
+def apply_masks(
+    boxes:        dict[str, tuple],
+    hands:        list[HandData],
+    object_masks: dict[str, np.ndarray],
+    hand_masks:   list[np.ndarray],
+) -> tuple[list[ObjectData], list[HandData]]:
+    """
+    Turn the masks of one frame into the quantities the cost function needs:
+    each object's mask area |M_oi| and each hand's overlap |M_h ∩ M_oi| with
+    every object (Eq. 8). The masks themselves are not kept.
+
+    Returns the frame's objects and its hands with their overlaps filled in.
+    """
+    objects = [
+        ObjectData(
+            label=label,
+            centroid=np.array(_box_center(box), dtype=np.float32),
+            bbox=box,
+            area=int(np.count_nonzero(object_masks[label])),
+        )
+        for label, box in boxes.items()
+    ]
+    measured_hands = [
+        replace(hand, overlap={
+            label: int(np.count_nonzero(hand_mask & object_mask))
+            for label, object_mask in object_masks.items()
+        })
+        for hand, hand_mask in zip(hands, hand_masks)
+    ]
+    return objects, measured_hands
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -465,9 +552,9 @@ class MultiObjectTracker:
 
     # ── Public interface ──────────────────────────────────────────────────────
 
-    def update(self, frame: np.ndarray) -> dict[str, ObjectData]:
+    def update(self, frame: np.ndarray) -> dict[str, tuple]:
         """
-        Advance all trackers by one frame and return per-object tracking data.
+        Advance all trackers by one frame.
 
         Parameters
         ----------
@@ -475,7 +562,7 @@ class MultiObjectTracker:
 
         Returns
         -------
-        dict  { label -> ObjectData }
+        dict  { label -> (x1, y1, x2, y2) bounding box }
         """
         self._frame_count += 1
         fh, fw = frame.shape[:2]
@@ -484,7 +571,7 @@ class MultiObjectTracker:
         if self.redetect_every > 0 and self._frame_count % self.redetect_every == 0:
             self._redetect(frame)
 
-        objects: dict[str, ObjectData] = {}
+        boxes: dict[str, tuple] = {}
 
         for label, tracker in self._trackers.items():
             ok, bbox_xywh = tracker.update(frame)
@@ -501,18 +588,9 @@ class MultiObjectTracker:
                 # Tracker lost; fall back to last known bounding box
                 x, y, bw, bh = self._bboxes.get(label, (0, 0, 1, 1))
 
-            x1, y1, x2, y2 = x, y, x + bw, y + bh
-            cx, cy          = x + bw // 2, y + bh // 2
-            mask            = _make_bbox_mask(frame, (x1, y1, x2, y2))
+            boxes[label] = (x, y, x + bw, y + bh)
 
-            objects[label] = ObjectData(
-                label=label,
-                centroid=np.array([cx, cy], dtype=np.float32),
-                bbox=(x1, y1, x2, y2),
-                mask=mask,
-            )
-
-        return objects
+        return boxes
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -660,99 +738,85 @@ def compute_relative_velocity(
 # Results I/O
 # ─────────────────────────────────────────────────────────────────────────────
 
+def label_token(label: str) -> str:
+    """
+    Turn a VLM object label into a single whitespace-free token
+    ("small bowl" -> "small_bowl").
+
+    Every downstream file is whitespace-separated, so a label containing
+    spaces would otherwise be split into several columns.
+    """
+    return "_".join(label.split())
+
+
 def save_results_txt(
     frame_results: list,   # list[FrameResult]
     output_path:   str,
     fps:           float,
 ) -> None:
     """
-    Write all per-frame tracking results to a formatted plain-text file.
+    Write all per-frame tracking results to the whitespace-separated file
+    read by keyframes/cost_function.py.
 
     File format
-    ----------------------------
-    Header block with video metadata.
+    -----------
+      # FPS: <fps>
+      # num_hands: <max number of hands detected in one frame>
+      FRAME <idx> t=<ms>
+      HAND <side> <cx> <cy> <kp0x> <kp0y> ... <kp20x> <kp20y> <bx1> <by1> <bx2> <by2> [<label>=<px> ...]
+      OBJECT <label> <cx> <cy> <bx1> <by1> <bx2> <by2> <area>
 
-    Per-frame block:
-      FRAME <idx>  t=<ms> ms
-        HAND  <side>  centroid=(<x>, <y>)  wrist=(<x>, <y>)
-              spread=<R> px  bbox=(<x1>,<y1>,<x2>,<y2>)
-        OBJECT <label>  centroid=(<x>, <y>)  bbox=(...)  mask=<yes|no>
-        DISTANCE  hand[<idx>:<side>] -> <label> : <d> px
+    A FRAME line is followed by one HAND line per detected hand (none when no
+    hand is detected) and one OBJECT line per tracked object. Each HAND line
+    carries the hand position (Sec. III-A), the 21 MediaPipe landmarks needed
+    by the gesture-based costs, and its SAM2 mask overlap |M_h ∩ M_oi| in
+    pixels with each object. <area> is the object's SAM2 mask area |M_oi|.
+    Object labels are written with label_token().
 
     Parameters
     ----------
     frame_results : list[FrameResult]
     output_path   : destination .txt file path (parent dirs created if needed)
-    fps           : video frame rate (for header info only)
+    fps           : video frame rate
     """
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
-    sep_heavy = "=" * 70
-    sep_light = "-" * 70
+    num_hands = max((len(fr.hands) for fr in frame_results), default=0)
+    all_labels = sorted({
+        label_token(obj.label)
+        for fr in frame_results
+        for obj in fr.objects
+    })
 
     with open(output_path, "w", encoding="utf-8") as f:
+        f.write("# HAND-OBJECT TRACKING RESULTS\n")
+        f.write(f"# FPS: {fps:.2f}\n")
+        f.write(f"# num_hands: {num_hands}\n")
+        f.write(f"# frames: {len(frame_results)}\n")
+        f.write(f"# objects: {', '.join(all_labels) if all_labels else 'none'}\n")
 
-        # ── File header ───────────────────────────────────────────────────────
-        f.write(sep_heavy + "\n")
-        f.write("  HAND-OBJECT TRACKING RESULTS\n")
-        f.write(sep_heavy + "\n")
-        f.write(f"  Video FPS      : {fps:.2f}\n")
-        f.write(f"  Frames stored  : {len(frame_results)}\n")
-
-        # Collect unique object labels from all frames
-        all_labels = sorted({
-            obj.label
-            for fr in frame_results
-            for obj in fr.objects
-        })
-        f.write(f"  Tracked objects: {', '.join(all_labels) if all_labels else 'none'}\n")
-        f.write(sep_heavy + "\n\n")
-
-        # ── Per-frame blocks ──────────────────────────────────────────────────
         for fr in frame_results:
-            f.write(f"FRAME {fr.frame_idx:05d}  t={fr.timestamp_ms:.1f} ms\n")
-            f.write(sep_light + "\n")
+            f.write(f"FRAME {fr.frame_idx} t={fr.timestamp_ms:.3f}\n")
 
-            # Hand entries
-            if fr.hands:
-                for hand in fr.hands:
-                    cx, cy = hand.centroid
-                    wx, wy = hand.wrist
-                    x1, y1, x2, y2 = hand.bbox
-                    f.write(
-                        f"  HAND  {hand.handedness:<6s}  "
-                        f"centroid=({cx:7.1f}, {cy:7.1f})  "
-                        f"wrist=({wx:7.1f}, {wy:7.1f})  "
-                        f"spread={hand.hand_spread():6.2f} px  "
-                        f"bbox=({x1},{y1},{x2},{y2})\n"
-                    )
-            else:
-                f.write("  HAND  [not detected]\n")
-
-            # Object entries
-            if fr.objects:
-                for obj in fr.objects:
-                    cx, cy     = obj.centroid
-                    x1, y1, x2, y2 = obj.bbox
-                    has_mask   = "yes" if obj.mask is not None else "no"
-                    f.write(
-                        f"  OBJECT  {obj.label:<30s}  "
-                        f"centroid=({cx:7.1f}, {cy:7.1f})  "
-                        f"bbox=({x1},{y1},{x2},{y2})  "
-                        f"mask={has_mask}\n"
-                    )
-            else:
-                f.write("  OBJECT  [not detected]\n")
-
-            # Hand-object distances
-            dists = fr.hand_object_distances()
-            for (h_idx, label), d in dists.items():
-                side = fr.hands[h_idx].handedness if fr.hands else "?"
+            for hand in fr.hands:
+                cx, cy = hand.centroid
+                keypoints = " ".join(f"{v:.2f}" for v in hand.keypoints.ravel())
+                x1, y1, x2, y2 = hand.bbox
+                overlaps = "".join(
+                    f" {label_token(label)}={pixels}"
+                    for label, pixels in hand.overlap.items()
+                )
                 f.write(
-                    f"  DISTANCE  hand[{h_idx}:{side}] -> "
-                    f"{label:<30s}: {d:8.1f} px\n"
+                    f"HAND {hand.handedness} {cx:.2f} {cy:.2f} {keypoints} "
+                    f"{x1} {y1} {x2} {y2}{overlaps}\n"
                 )
 
-            f.write("\n")
+            for obj in fr.objects:
+                cx, cy = obj.centroid
+                x1, y1, x2, y2 = obj.bbox
+                f.write(
+                    f"OBJECT {label_token(obj.label)} {cx:.2f} {cy:.2f} "
+                    f"{x1} {y1} {x2} {y2} {obj.area}\n"
+                )
 
-    print(f"[Output]  Results saved  →  {output_path}")
+    print(f"[Output]  Results saved  →  {output_path}  (num_hands={num_hands})")

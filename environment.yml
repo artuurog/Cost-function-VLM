@@ -1,0 +1,53 @@
+# Conda environment for the Cost-function-VLM pipeline.
+#
+#   conda env create -f environment.yml
+#   conda activate cost-function-vlm
+#
+# Python packages come from pip so that MediaPipe, OpenCV and PyTorch resolve
+# against each other in one solver.
+#
+# If you have packages in a per-user site-packages for Python 3.11
+# (pip install --user), set PYTHONNOUSERSITE=1 in the shell before creating the
+# environment; otherwise pip treats those packages as already installed and
+# leaves them out of the environment.
+name: cost-function-vlm
+channels:
+  - conda-forge
+variables:
+  # Keep per-user site-packages from shadowing the environment's packages.
+  PYTHONNOUSERSITE: "1"
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      # CUDA 12.8 builds of torch/torchvision where available (Windows, Linux);
+      # other platforms fall back to the default PyPI wheels.
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+
+      # Numerics: cost function, smoothing, peak picking
+      - numpy>=1.26,<2          # mediapipe 0.10.21 requires numpy < 2
+      - scipy>=1.11
+
+      # Vision: video I/O, CSRT object tracking, hand landmarks
+      # mediapipe 0.10.30+ removed mp.solutions.hands, used by tracking/ and utils/.
+      - mediapipe==0.10.21
+      # contrib build provides cv2.TrackerCSRT_create; it is also mediapipe's own
+      # OpenCV dependency. Do not add opencv-python alongside it (both install cv2).
+      - opencv-contrib-python>=4.8,<5
+      - pillow>=10
+
+      # Models: GroundingDINO detection, local VLM inference
+      # torch is pinned to the newest release on the cu128 index: pip only picks
+      # the CUDA build when PyPI has no newer plain version to prefer over it.
+      - torch==2.11.*
+      - torchvision==0.26.*
+      # 5.x breaks remote-code models such as Molmo2 (trust_remote_code=True).
+      - transformers>=4.51,<5
+      - accelerate>=1.0         # device_map="auto" in the local VLM backends
+
+      # VLM access through the HuggingFace router (OpenAI-compatible API)
+      - openai>=1.40
+      - huggingface_hub>=0.30
+
+      # Robot bridge: pose_config.yaml
+      - pyyaml>=6

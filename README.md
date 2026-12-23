@@ -32,10 +32,10 @@ This repository implements the methodology described in the paper "Learning Long
 The pipeline proceeds as follows:
 
 1. A VLM identifies all objects in the first frame of the video.
-2. An open-vocabulary object detector (GroundingDINO) and a hand tracker (MediaPipe) localize all entities frame by frame.
+2. An open-vocabulary object detector (GroundingDINO) and a hand tracker (MediaPipe) localize all entities frame by frame, and SAM 2 segments the objects and hands.
 3. A seven-term cost function `J_i(t)` is evaluated for every hand-object pair `(hand, object_i)` at every frame `t`.
-4. A temperature-scaled softmax converts the costs into interaction probabilities `P_i(t)`.
-5. The frames corresponding to local probability maxima are extracted as keyframes, each annotated with the dominant interacting object.
+4. A temperature-scaled softmax converts the costs into interaction scores `S_i(t)`.
+5. The frames at local maxima of each smoothed score are extracted as keyframes, each annotated with the object whose score peaked. With a single object the softmax is bypassed and keyframes are taken at local minima of the smoothed cost.
 6. The keyframes are fed sequentially to a VLM for task understanding and PDDL plan generation.
 7. The generated PDDL triple (domain, problem, plan) is validated and repaired, again with the VLM as the reasoning core.
 8. The validated plan is translated into ABB RAPID instructions and streamed to the robot controller.
@@ -121,8 +121,8 @@ python src/tracking/track_hands.py --input video.mp4 [--output annotated.mp4] \
 
 | Module | Purpose |
 |---|---|
-| `cost_function.py` | Evaluates the seven cost terms (`phi_d`, `phi_v`, `phi_dir`, `phi_obj`, `phi_comp`, `phi_enc`, `phi_couple`) and their weighted sum `J` for every hand-object pair at every frame. Reads `tracking_results.txt`, writes `cost_function.txt`. |
-| `interaction_prob.py` | Converts costs into interaction probabilities with a temperature-scaled softmax, smooths them with a Savitzky-Golay filter, and picks the local maxima above a P90 threshold. Writes `interaction_probability.txt`, including the final keyframe table. |
+| `cost_function.py` | Evaluates the seven cost terms (`phi_d`, `phi_v`, `phi_dir`, `phi_obj`, `phi_comp`, `phi_enc`, `phi_couple`) and their unweighted sum `J` for every hand-object pair at every frame, separately for each hand. Reads `tracking_results.txt`, writes `cost_function.txt`. |
+| `interaction_prob.py` | Converts costs into interaction probabilities with a temperature-scaled softmax (per hand, combined by a per-object maximum when two hands are tracked), smooths them with a Savitzky-Golay filter, and picks the local maxima above a P90 threshold. Writes `interaction_probability.txt`, including the final keyframe table. |
 | `keyframes.py` | Reads the keyframe table and extracts the corresponding video frames, either as one JPEG per keyframe or as a single summary `.mp4` clip. |
 
 These three run in order and each consumes the previous one's output file, so they can be run independently or re-run in isolation after a parameter change.
@@ -133,7 +133,7 @@ All three modules reach the VLM through an OpenAI-compatible endpoint (HuggingFa
 
 | Module | Input | Output |
 |---|---|---|
-| `vlm_learning.py` | The extracted keyframes, in temporal order, each labelled with its dominant object | A PDDL domain, problem and plan describing the demonstrated task |
+| `vlm_learning.py` | The extracted keyframes, in temporal order, each labelled with the object whose score peaked | A PDDL domain, problem and plan describing the demonstrated task |
 | `pddl_validator.py` | A PDDL domain, problem and plan | The same three files, revised and corrected, plus a validation report |
 | `vlm_plan_adapter.py` | A domain, a problem and an image of the current workspace | A grounded plan re-adapted to the scene as it actually is |
 
@@ -207,24 +207,28 @@ The dataset containing the human video demonstrations used in this study is avai
 
 ## Dependencies
 
-Install all Python dependencies with:
+Create and activate the conda environment from the repository root:
 
 ```bash
-pip install opencv-python mediapipe openai pillow numpy scipy torch torchvision \
-            transformers huggingface_hub pyyaml
+conda env create -f environment.yml
+conda activate cost-function-vlm
 ```
+
+To pick up later changes to `environment.yml`, run `conda env update -f environment.yml --prune`.
 
 Roughly, which package serves what:
 
 | Package | Used by |
 |---|---|
-| `opencv-python` | video I/O and image handling across the pipeline |
-| `mediapipe` | hand keypoint tracking |
+| `opencv-contrib-python` | video I/O, image handling and CSRT object tracking (`cv2.TrackerCSRT_create` is only in the contrib build) |
+| `mediapipe` | hand keypoint tracking — pinned to 0.10.21, the last release with `mp.solutions.hands` |
 | `numpy`, `scipy` | cost function, smoothing and peak picking |
-| `torch`, `torchvision`, `transformers` | GroundingDINO, and local VLM inference |
+| `torch`, `torchvision`, `transformers`, `accelerate` | GroundingDINO, and local VLM inference |
 | `openai`, `huggingface_hub` | VLM access through the HuggingFace router |
 | `pillow` | image encoding for VLM calls |
 | `pyyaml` | `pose_config.yaml` in the bridge |
+
+`torch` is installed from the CUDA 12.8 wheel index where one exists (Windows, Linux), so GroundingDINO and local inference run on an NVIDIA GPU; elsewhere the CPU build is installed. Running Molmo2-8B locally (`INFERENCE_MODE = "local"`) needs a GPU with enough memory for an 8B model; the default `"api"` mode does not.
 
 **External model access:**
 
@@ -249,6 +253,7 @@ OUTPUT_PATH    = "results/tracking_results.txt"
 API_KEY = "hf-..."
 DINO_THRESHOLD = 0.30       # GroundingDINO confidence threshold
 REDETECT_EVERY = 30         # Re-run detection every N frames (0 = disabled)
+SAM2_MODEL     = "facebook/sam2.1-hiera-small"   # SAM 2 checkpoint for object/hand masks
 DISPLAY        = True       # Show live annotated video
 SKIP_FRAMES    = 0          # Subsample rate (0 = process every frame)
 ```
@@ -263,9 +268,8 @@ COST_OUTPUT_PATH      = "results/cost_function.txt"
 ```python
 COST_FILE_PATH    = "results/cost_function.txt"
 OUTPUT_PATH       = "results/interaction_probability.txt"
-SG_WINDOW_LENGTH  = 11      # Savitzky-Golay window length
-SG_POLYORDER      = 3       # Savitzky-Golay polynomial order
-MIN_PEAK_DISTANCE = 5       # Minimum separation between probability peaks
+SG_WINDOW_LENGTH  = 20      # Savitzky-Golay window length (frames)
+SG_POLYORDER      = 2       # Savitzky-Golay polynomial order
 ```
 
 **`keyframes.py`**
@@ -339,43 +343,53 @@ NUM_PATCHES          = 3      # number of square patches
 
 ### `results/tracking_results.txt`
 
-One block per frame. Each block starts with a `FRAME` line followed by optional `HAND` and `OBJECT` lines:
+Written by `track_combined.py` (`utils.save_results_txt`). One block per frame: a `FRAME` line followed by one `HAND` line per detected hand (none when no hand is visible) and one `OBJECT` line per tracked object:
 
 ```
 # FPS: 30.00
-FRAME 0 
-HAND Right  <cx> <cy>  <kp0x> <kp0y> ... <kp20x> <kp20y>  <bx1> <by1> <bx2> <by2>
-OBJECT red_block  <cx> <cy>  <bx1> <by1> <bx2> <by2>
-OBJECT blue_cup   <cx> <cy>  <bx1> <by1> <bx2> <by2>
-FRAME 1
+# num_hands: 1
+FRAME 0 t=33.333
+HAND Right <cx> <cy> <kp0x> <kp0y> ... <kp20x> <kp20y> <bx1> <by1> <bx2> <by2> red_block=<px> small_bowl=<px>
+OBJECT red_block <cx> <cy> <bx1> <by1> <bx2> <by2> <area>
+OBJECT small_bowl <cx> <cy> <bx1> <by1> <bx2> <by2> <area>
+FRAME 1 t=66.667
 ...
 ```
 
-The `HAND` line encodes: 2 centroid floats + 42 keypoint floats (21 × 2) + 4 bbox ints = 48 values total.
+- `num_hands` is the largest number of hands detected in a single frame (1 or 2); `cost_function.py` switches to bimanual processing when it is 2. With two hands, each hand track follows one handedness (`Right` → hand 1, `Left` → hand 2).
+- The `HAND` line encodes 48 values: the hand position (the mean of the 21 landmarks and the bounding-box center), 42 landmark floats (21 × 2, MediaPipe order) and 4 bbox ints. The landmarks feed the gesture-based costs. The trailing `<label>=<px>` tokens give the pixel overlap between the hand's SAM 2 mask and each object's mask.
+- `<area>` on an `OBJECT` line is the pixel area of the object's SAM 2 mask. Object masks are prompted with the tracked box and the detection center; hand masks with the hand box and the wrist and finger-base landmarks. Only these pixel counts are stored, not the masks.
+- Object labels are the VLM labels with whitespace replaced by `_` (`small bowl` → `small_bowl`), so every line splits cleanly on whitespace.
+
+`cost_function.py` rejects files in any other layout, including the human-readable format written by earlier versions, because that format carries no hand landmarks.
 
 ### `results/cost_function.txt`
 
-One data block per object. Each block has a column header comment followed by fixed-width rows:
+One data block per object. Each block has a column header comment followed by fixed-width rows. Columns are prefixed per hand track: `h1_` always, `h2_` as well when two hands are tracked. `h<m>_detected` is 1 when hand *m* is detected in the frame:
 
 ```
 # OBJECT: red_block
-#    frame_idx  timestamp_ms    phi_d    phi_v  phi_dir  phi_obj  phi_comp  phi_enc  phi_couple          J
+#    frame_idx  timestamp_ms  h1_detected  h1_phi_d  h1_phi_v  h1_phi_dir  h1_phi_obj  h1_phi_comp  h1_phi_enc  h1_phi_couple  h1_J  [h2_detected ... h2_J]
 ```
+
+`interaction_prob.py` locates columns by these names. For two hands it computes the softmax score of each hand separately, sets it to 0 where that hand is not detected, and takes the per-object maximum (Eq. 14 of the paper).
 
 ### `results/interaction_probability.txt`
 
-Contains per-object probability time histories followed by the final keyframe table:
+Contains per-object score time histories followed by the final keyframe table:
 
 ```
 # OBJECT: red_block
-#   P90 threshold used for peak filtering: 0.412300
+#   Peak threshold: P90 of smoothed score = 0.412300
 #    frame_idx  timestamp_ms    P_raw   P_smooth
           ...
 
 # KEYFRAME TABLE
-#     rank  frame_idx  timestamp_ms        dominant_object  probability
+#     rank  frame_idx  timestamp_ms           object  probability
 
 ```
+
+Each keyframe row is one retained peak, labelled with the object whose smoothed score produced it; peaks of different objects at the same frame give separate rows. With a single tracked object the columns are `J_raw J_smooth` (the cost), the threshold is the 10th percentile of the smoothed cost, keyframes are its local minima, and `probability` is 1.
 
 ### Keyframe images
 
@@ -409,8 +423,8 @@ results/
 ├── cost_function.txt             # Seven cost terms + J for each object, each frame
 ├── interaction_probability.txt   # Smoothed P_i(t), peaks, and keyframe table
 ├── keyframes/
-│   ├── kf_001_frame0042_red_block.jpg
-│   ├── kf_002_frame0107_blue_cup.jpg
+│   ├── keyframe_001_frame00042_red_block.jpg
+│   ├── keyframe_002_frame00107_blue_cup.jpg
 │   └── ...
 ├── pddl/                         # Generated by vlm_learning.py
 │   ├── <task>_domain.pddl

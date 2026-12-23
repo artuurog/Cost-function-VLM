@@ -57,9 +57,10 @@ class HandData:
 
     @property
     def centroid(self) -> np.ndarray:
-        """bbox center"""
+        """Hand position: mean of the 21 landmarks and the bbox center (paper, Sec. III-A)."""
         x1, y1, x2, y2 = self.bbox
-        return np.array([(x1 + x2) / 2, (y1 + y2) / 2], dtype=np.float32)
+        bbox_center = np.array([(x1 + x2) / 2, (y1 + y2) / 2], dtype=np.float32)
+        return np.vstack([self.keypoints, bbox_center]).mean(axis=0)
 
     @property
     def fingertips(self) -> np.ndarray:
