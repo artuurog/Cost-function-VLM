@@ -3,10 +3,12 @@ execution.py
 ============
 Closed-loop execution of a learned task (Sec. III-E).
 
-1. The eye-in-hand camera observes the workspace and the VLM locates the
-   objects of the learned task (perception output).
+1. The eye-in-hand camera observes the workspace; the VLM locates the objects
+   and target locations of the learned task and their positions are expressed
+   in the robot frame (perception output).
 2. Task adaptation: the VLM adapts the learned PDDL problem and plan to the
-   observed scene (vlm/vlm_plan_adapter.py).
+   observed scene (vlm/vlm_plan_adapter.py); the PDDL validator checks the
+   adapted problem and plan and has the VLM repair them (vlm/pddl_validator.py).
 3. Each plan action is mapped to a robot atomic skill. For grasp and drop the
    VLM identifies the grasp / placement point in the camera image; the point
    is deprojected with the depth measurement, transformed into the robot frame
@@ -34,6 +36,7 @@ _SRC = Path(__file__).resolve().parents[1]
 for _folder in ("utils", "vlm", "bridge"):
     sys.path.insert(0, str(_SRC / _folder))
 
+import pddl_validator as validator                                     # noqa: E402
 import vlm_plan_adapter as adapter                                     # noqa: E402
 from pddl2rapid import (                                               # noqa: E402
     PDDLAction, PDDLPlanParser, PoseRegistry, Position, Quaternion,
@@ -210,19 +213,31 @@ class ClosedLoopExecutor:
 
     def adapt(self, obs: Observation, domain: str, problem: str, plan: str,
               templates: dict) -> tuple[str, list[PDDLAction]]:
-        """Task adaptation of the learned problem and plan to the observed scene."""
-        positions = {}
+        """
+        Task adaptation of the learned problem and plan to the observed scene,
+        followed by PDDL validation and repair of the adapted problem and plan.
+        """
+        T_base_tcp = pose_to_matrix(*self._tcp())
+        positions = {}                         # robot-frame positions [mm]
         for name in problem_objects(problem):
             try:
-                positions[name] = vlm_point(obs.color, f"the {readable(name)}", HF_TOKEN, VLM_MODEL)
+                point, _ = self._locate(obs, f"the {readable(name)}", T_base_tcp)
             except ValueError as exc:          # not visible, e.g. held in the gripper
                 print(f"[Perception] {name} not located: {exc}")
+                continue
+            positions[name] = tuple(round(float(c), 1) for c in point)
         with tempfile.TemporaryDirectory() as tmp:
             image_path = str(Path(tmp) / "workspace.jpg")
             cv2.imwrite(image_path, obs.color)
             problem, actions = adapter.adapt_task(image_path, positions, domain,
                                                   problem, plan, templates)
-        return problem, parse_actions(actions)
+            _, problem, plan, report = validator.repair(
+                domain, problem, "\n".join(actions),
+                scene_image=image_path, freeze_domain=True,
+            )
+        if not report.is_clean:
+            raise RuntimeError(f"The adapted plan is not valid:\n{report.to_text()}")
+        return problem, parse_actions(adapter.extract_plan_actions(plan))
 
     def run(self, domain: str, problem: str, plan: str, templates: dict) -> None:
         problem, actions = self.adapt(self.observe(), domain, problem, plan, templates)
@@ -250,8 +265,9 @@ class ClosedLoopExecutor:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    # the adapter reads its VLM settings from module constants
+    # the adapter and the validator read their VLM settings from module constants
     adapter.HF_TOKEN, adapter.VLM_MODEL = HF_TOKEN, VLM_MODEL
+    validator.API_KEY, validator.MODEL_NAME = HF_TOKEN, VLM_MODEL
     domain, problem, plan = (Path(f).read_text(encoding="utf-8")
                              for f in (DOMAIN_FILE, PROBLEM_FILE, PLAN_FILE))
 

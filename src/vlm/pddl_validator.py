@@ -975,16 +975,24 @@ def build_review_prompt(domain_text: str, problem_text: str, plan_text: str,
     )
 
 
-def build_messages(prompt: str) -> List[Message]:
-    """Build the chat messages, attaching the workspace image when configured."""
+FROZEN_DOMAIN_INSTRUCTION = (
+    "\n\nThe domain is fixed: return it unchanged and repair only the problem "
+    "and the plan."
+)
+
+
+def build_messages(prompt: str, scene_image: str = "",
+                   freeze_domain: bool = False) -> List[Message]:
+    """Build the chat messages, attaching the workspace image when given."""
     content: List[Dict[str, object]] = [{"type": "text", "text": prompt}]
-    if SCENE_IMAGE:
+    if scene_image:
         content.append({
             "type": "image_url",
-            "image_url": {"url": _image_to_data_url(SCENE_IMAGE)},
+            "image_url": {"url": _image_to_data_url(scene_image)},
         })
+    system = SYSTEM_INSTRUCTION + (FROZEN_DOMAIN_INSTRUCTION if freeze_domain else "")
     return [
-        {"role": "system", "content": SYSTEM_INSTRUCTION},
+        {"role": "system", "content": system},
         {"role": "user", "content": content},
     ]
 
@@ -1092,31 +1100,16 @@ def _print_report(report: Report, indent: str = "    ") -> None:
         say(f"{indent}no findings")
 
 
-def review_and_correct(domain_file: str = DOMAIN_FILE,
-                       problem_file: str = PROBLEM_FILE,
-                       plan_file: str = PLAN_FILE,
-                       output_dir: str = OUTPUT_DIR) -> Dict[str, Path]:
+def repair(domain_text: str, problem_text: str, plan_text: str,
+           scene_image: str = "",
+           freeze_domain: bool = False) -> Tuple[str, str, str, Report]:
     """
-    Validate the three PDDL files, repair them with the VLM and write the
-    revised triple. Returns the paths of the files written.
+    Validate a domain/problem/plan triple and repair it with the VLM for up to
+    MAX_REPAIR_ROUNDS rounds. With *freeze_domain* the domain is kept as given.
+
+    Returns the (possibly revised) domain, problem and plan with the report of
+    the final symbolic check.
     """
-    source = {"domain": Path(domain_file),
-              "problem": Path(problem_file),
-              "plan": Path(plan_file)}
-    for name, path in source.items():
-        if not path.is_file():
-            raise FileNotFoundError(f"{name} file not found: '{path}'")
-
-    say("=== VLM PDDL validator ===")
-    say(f"  Model   : {MODEL_NAME}  ({BASE_URL})")
-    say(f"  Domain  : {source['domain']}")
-    say(f"  Problem : {source['problem']}")
-    say(f"  Plan    : {source['plan']}")
-
-    domain_text  = source["domain"].read_text(encoding="utf-8")
-    problem_text = source["problem"].read_text(encoding="utf-8")
-    plan_text    = source["plan"].read_text(encoding="utf-8")
-
     say("[INFO] Pass 0 - symbolic validation of the input files ...")
     report = validate(domain_text, problem_text, plan_text)
     _print_report(report)
@@ -1129,7 +1122,7 @@ def review_and_correct(domain_file: str = DOMAIN_FILE,
         say(f"[INFO] Round {round_index} - {reason} with the VLM ...")
         prompt = build_review_prompt(domain_text, problem_text, plan_text,
                                      report, round_index)
-        response = call_vlm(build_messages(prompt))
+        response = call_vlm(build_messages(prompt, scene_image, freeze_domain))
 
         try:
             sections = parse_revision(response)
@@ -1137,6 +1130,8 @@ def review_and_correct(domain_file: str = DOMAIN_FILE,
             say(f"  [WARNING] {exc}")
             say("  [WARNING] keeping the previous version of the files.")
             break
+        if freeze_domain:
+            sections["domain"] = domain_text
 
         candidate = validate(sections["domain"], sections["problem"], sections["plan"])
 
@@ -1163,6 +1158,37 @@ def review_and_correct(domain_file: str = DOMAIN_FILE,
 
         if report.is_clean:
             break
+
+    return domain_text, problem_text, plan_text, report
+
+
+def review_and_correct(domain_file: str = DOMAIN_FILE,
+                       problem_file: str = PROBLEM_FILE,
+                       plan_file: str = PLAN_FILE,
+                       output_dir: str = OUTPUT_DIR) -> Dict[str, Path]:
+    """
+    Validate the three PDDL files, repair them with the VLM and write the
+    revised triple. Returns the paths of the files written.
+    """
+    source = {"domain": Path(domain_file),
+              "problem": Path(problem_file),
+              "plan": Path(plan_file)}
+    for name, path in source.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"{name} file not found: '{path}'")
+
+    say("=== VLM PDDL validator ===")
+    say(f"  Model   : {MODEL_NAME}  ({BASE_URL})")
+    say(f"  Domain  : {source['domain']}")
+    say(f"  Problem : {source['problem']}")
+    say(f"  Plan    : {source['plan']}")
+
+    domain_text, problem_text, plan_text, report = repair(
+        source["domain"].read_text(encoding="utf-8"),
+        source["problem"].read_text(encoding="utf-8"),
+        source["plan"].read_text(encoding="utf-8"),
+        scene_image=SCENE_IMAGE,
+    )
 
     written = write_outputs(domain_text, problem_text, plan_text,
                             report, output_dir, source)

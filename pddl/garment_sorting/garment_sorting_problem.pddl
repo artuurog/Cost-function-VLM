@@ -44,14 +44,20 @@
     ;; garment4, garment5 belong to container_B (second garment category)
     (assigned-to garment4 container_B)
     (assigned-to garment5 container_B)
+
+    ;; --- Sorting order (as demonstrated) ---
+    (turn garment1)
+    (next garment1 garment2)
+    (next garment2 garment3)
+    (next garment3 garment4)
+    (next garment4 garment5)
   )
 
   ;; -----------------------------------------------------------------------
   ;; Goal
   ;; -----------------------------------------------------------------------
-  ;; All garments must end up inside their assigned containers.
-  ;; The order of operations is unconstrained at the PDDL level;
-  ;; the planner will find an optimal sequence of grasp/move/drop actions.
+  ;; All garments must end up inside their assigned containers; the turn /
+  ;; next facts make the garments be sorted in the demonstrated order.
   ;; -----------------------------------------------------------------------
   (:goal
     (and

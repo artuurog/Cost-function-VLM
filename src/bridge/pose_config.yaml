@@ -25,16 +25,23 @@ locations:
     zone_data: z5
     motion_type: MoveJ
 
-  above_target_loc:
-    position: [600.0, -150.0, 250.0]
-    quaternion: [0.707, 0.0, 0.707, 0.0]
-    speed_data: v100
-    zone_data: z5
-    motion_type: MoveJ
-
-  target_loc:
+  target_1:
     position: [600.0, -150.0, 120.0]
-    quaternion: [0.707, 0.0, 0.707, 0.0]
+    quaternion: [0.5, 0.5, 0.5, 0.5]   # head_down_orient: hammer head on the target
+    speed_data: v50
+    zone_data: fine
+    motion_type: MoveL
+
+  target_2:
+    position: [600.0, -50.0, 120.0]
+    quaternion: [0.5, 0.5, 0.5, 0.5]   # head_down_orient: hammer head on the target
+    speed_data: v50
+    zone_data: fine
+    motion_type: MoveL
+
+  target_3:
+    position: [600.0, 50.0, 120.0]
+    quaternion: [0.5, 0.5, 0.5, 0.5]   # head_down_orient: hammer head on the target
     speed_data: v50
     zone_data: fine
     motion_type: MoveL
@@ -44,8 +51,5 @@ locations:
 # Applied by the orient skill: they replace the quaternion of the target pose.
 # ============================================================
 orientations:
-  vertical_orient:
-    quaternion: [0.707, 0.707, 0.0, 0.0]
-
-  hammer_strike_orient:
+  head_down_orient:
     quaternion: [0.5, 0.5, 0.5, 0.5]

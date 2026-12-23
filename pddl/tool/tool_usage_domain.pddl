@@ -2,7 +2,8 @@
 ; DOMAIN: tool_usage
 ; Robot: gofa_robot
 ; Tools: hammer, screwdriver
-; Task:  pick the tool by its handle and place its tip on a target
+; Task:  pick the hammer by its handle and place its head on
+;        the targets in the demonstrated order
 ; ============================================================
 
 (define (domain tool_usage)
@@ -22,9 +23,8 @@
     hammer         - tool   ; subtype: hammer
     screwdriver    - tool   ; subtype: screwdriver
     location       ; a pose / position in the workspace
-    target         - location  ; the goal contact location
+    target         - location  ; a location the hammer head is placed on
     grasp_point    ; the designated handle region of a tool
-    tip            ; the functional end of a tool
     orientation    ; an end-effector orientation descriptor
   )
 
@@ -41,29 +41,23 @@
     ; --- tool properties ---
     (tool_at           ?t - tool     ?l - location)
     (tool_has_handle   ?t - tool     ?g - grasp_point)
-    (tool_has_tip      ?t - tool     ?tp - tip)
-    (tool_is_hammer    ?t - tool)                 ; flags tool subtype
-    (tool_is_screwdriver ?t - tool)
+    (tool_is_hammer    ?t - tool)
 
-    ; --- spatial relations ---
-    (above             ?l1 - location ?l2 - location)  ; l1 is directly above l2
-    (at_target         ?tp - tip      ?tgt - target)   ; tip in contact with target
-
-    ; --- orientation constraints ---
+    ; --- orientation ---
     (end_effector_orientation ?r - robot ?o - orientation)
-    (is_vertical_orient       ?o - orientation)  ; for screwdriver task
-    (is_hammer_strike_orient  ?o - orientation)  ; flat-face-down for hammer
+    (is_head_down_orient      ?o - orientation)  ; hammer head pointing down
+    (head_down         ?t - tool     ?r - robot) ; hammer held head-down
 
-    ; --- orientation satisfied flags ---
-    (screwdriver_ready ?t - tool ?r - robot)  ; vertical orient + secure grip
-    (hammer_ready      ?t - tool ?r - robot)  ; strike orient + secure grip
+    ; --- target order ---
+    (target_due        ?l - location)                 ; next target to touch
+    (target_after      ?l1 - location ?l2 - location) ; l2 follows l1
 
     ; --- task progress ---
-    (task_complete       ?t - tool  ?tgt - target)
+    (head_on           ?t - tool     ?l - location)   ; head placed on target
   )
 
   ; ----------------------------------------------------------
-  ; ACTIONS  (atomic skills: grasp, orient, move, drop, gripper_open)
+  ; ACTIONS  (atomic skills: grasp, orient, move, gripper_open)
   ; ----------------------------------------------------------
 
   ; --- GRASP ------------------------------------------------------
@@ -86,8 +80,7 @@
 
   ; --- ORIENT -----------------------------------------------------
   ; Rotate the end-effector holding the tool to the given orientation.
-  ;   * vertical orientation      -> screwdriver ready
-  ;   * hammer-strike orientation -> hammer ready (flat face down)
+  ; The head-down orientation makes the hammer ready to touch targets.
   (:action orient
     :parameters (?r - robot ?t - tool ?o - orientation ?l - location)
     :precondition (and
@@ -96,16 +89,15 @@
     )
     :effect (and
       (end_effector_orientation ?r ?o)
-      (when (and (tool_is_screwdriver ?t) (is_vertical_orient ?o))
-            (screwdriver_ready ?t ?r))
-      (when (and (tool_is_hammer ?t) (is_hammer_strike_orient ?o))
-            (hammer_ready ?t ?r))
+      (when (and (tool_is_hammer ?t) (is_head_down_orient ?o))
+            (head_down ?t ?r))
     )
   )
 
   ; --- MOVE -------------------------------------------------------
   ; Move the robot (with or without a tool) from one location to another.
-  ; If carrying a tool the orientation state is preserved.
+  ; Moving the head-down hammer onto the target that is due places the
+  ; hammer head on it, and the following target becomes due.
   (:action move
     :parameters (?r - robot ?from - location ?to - location)
     :precondition (and
@@ -114,38 +106,18 @@
     :effect (and
       (robot_at     ?r ?to)
       (not (robot_at ?r ?from))
-    )
-  )
-
-  ; --- DROP -------------------------------------------------------
-  ; From the waypoint above the target, lower the tool tip onto the target
-  ; and release the tool. Enforces tool-specific orientation constraints:
-  ;   * Screwdriver -> must be in vertical orientation
-  ;   * Hammer      -> must be in hammer-strike (flat-face-down) orientation
-  (:action drop
-    :parameters (?r - robot ?t - tool ?tp - tip ?above_tgt - location ?tgt - target)
-    :precondition (and
-      (gripper_holding     ?r ?t)
-      (tool_has_tip        ?t ?tp)
-      (robot_at            ?r ?above_tgt)
-      (above               ?above_tgt ?tgt)
-      ; tool-specific orientation guard
-      (or
-        (and (tool_is_screwdriver ?t) (screwdriver_ready ?t ?r))
-        (and (tool_is_hammer      ?t) (hammer_ready      ?t ?r))
-      )
-    )
-    :effect (and
-      (at_target     ?tp ?tgt)
-      (task_complete ?t  ?tgt)
-      ; robot releases tool at target
-      (gripper_empty   ?r)
-      (not (gripper_holding ?r ?t))
+      (forall (?t - tool)
+        (when (and (gripper_holding ?r ?t) (head_down ?t ?r) (target_due ?to))
+              (and (head_on ?t ?to) (not (target_due ?to)))))
+      (forall (?t - tool ?n - location)
+        (when (and (gripper_holding ?r ?t) (head_down ?t ?r) (target_due ?to)
+                   (target_after ?to ?n))
+              (target_due ?n)))
     )
   )
 
   ; --- GRIPPER_OPEN -----------------------------------------------
-  ; Open the gripper to release the tool (e.g. abort or regrasp).
+  ; Open the gripper to release the tool at the current location.
   (:action gripper_open
     :parameters (?r - robot ?t - tool ?l - location)
     :precondition (and
@@ -156,6 +128,7 @@
       (gripper_empty      ?r)
       (tool_at            ?t ?l)
       (not (gripper_holding ?r ?t))
+      (not (head_down     ?t ?r))
     )
   )
 

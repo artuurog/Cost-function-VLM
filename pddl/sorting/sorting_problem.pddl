@@ -44,14 +44,20 @@
     ;; obj4, obj5 belong to container_B (e.g. blue category)
     (assigned-to obj4 container_B)
     (assigned-to obj5 container_B)
+
+    ;; --- Sorting order (as demonstrated) ---
+    (turn obj1)
+    (next obj1 obj2)
+    (next obj2 obj3)
+    (next obj3 obj4)
+    (next obj4 obj5)
   )
 
   ;; -----------------------------------------------------------------------
   ;; Goal
   ;; -----------------------------------------------------------------------
-  ;; All items must end up inside their assigned containers.
-  ;; The order of operations is unconstrained at the PDDL level;
-  ;; the planner will find an optimal sequence of grasp/move/drop actions.
+  ;; All items must end up inside their assigned containers; the turn /
+  ;; next facts make the items be sorted in the demonstrated order.
   ;; -----------------------------------------------------------------------
   (:goal
     (and

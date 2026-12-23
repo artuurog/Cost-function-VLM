@@ -30,7 +30,8 @@ TEMPLATES_DIR   = "pddl/templates"    # generic PDDL templates
 OUTPUT_PROBLEM  = "adapted_problem.pddl"
 OUTPUT_PLAN     = "adapted_plan.pddl"
 
-# Perception output: {label: (u, v)} pixel position of each object in the scene
+# Perception output: {label: (x, y, z)} position of each object and target
+# location in the robot frame [mm]
 OBJECT_POSITIONS = {}
 
 # --- Inference parameters --------------------------------------------------
@@ -68,11 +69,11 @@ def encode_image_base64(path: str) -> str:
 
 
 def format_object_positions(object_positions: dict) -> str:
-    """Render the detected object positions as 'label: (u, v)' lines."""
+    """Render the robot-frame positions as 'label: (x, y, z)' lines."""
     if not object_positions:
         return "(no object positions provided)"
-    return "\n".join(f"  {label}: ({u}, {v})"
-                     for label, (u, v) in object_positions.items())
+    return "\n".join(f"  {label}: ({', '.join(str(c) for c in position)})"
+                     for label, position in object_positions.items())
 
 
 # ===========================================================================
@@ -83,8 +84,9 @@ def format_object_positions(object_positions: dict) -> str:
 SYSTEM_INSTRUCTION = (
     "You are a task-adaptation module for a robotic manipulator. You receive the "
     "learned task description (PDDL domain, problem and plan), the PDDL problem and "
-    "plan templates, an image of the current workspace, and the pixel positions of "
-    "the objects detected in it. Associate the symbolic objects and target locations "
+    "plan templates, an image of the current workspace, and the positions of the "
+    "objects and target locations detected in it, in the robot frame. Associate the "
+    "symbolic objects and target locations "
     "of the learned task with the corresponding entities in the current scene, then "
     "adapt the problem and the plan so that their initial state and action arguments "
     "are consistent with the observed scene. Preserve the task objective and the "
@@ -110,7 +112,7 @@ def build_adaptation_prompt(domain_text: str,
         f"=== LEARNED PDDL PLAN ===\n{plan_text.strip()}\n\n"
         f"=== PROBLEM TEMPLATE ===\n{templates['problem'].strip()}\n\n"
         f"=== PLAN TEMPLATE ===\n{templates['plan'].strip()}\n\n"
-        "=== DETECTED OBJECTS (pixel coordinates u, v) ===\n"
+        "=== PERCEPTION OUTPUT (robot frame x, y, z in mm) ===\n"
         f"{positions_block}\n\n"
         "=== OUTPUT ===\n"
         "Return the adapted problem and plan, each wrapped in the exact delimiters "

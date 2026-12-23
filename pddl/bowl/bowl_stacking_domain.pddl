@@ -68,20 +68,20 @@
   ;; -----------------------------------------------------------------------
   ;; Action: grasp
   ;; -----------------------------------------------------------------------
-  ;; Robot closes gripper around a bowl that is still on the table.
+  ;; Robot reaches a bowl that is still on the table and closes the gripper
+  ;; around it.
   ;;
   ;; Parameters : robot r, bowl b, location loc
-  ;; Pre        : robot at loc, bowl at loc, gripper empty,
+  ;; Pre        : bowl at loc, gripper empty,
   ;;              bowl is on the table (not yet stacked),
   ;;              bowl is NOT the fixed target receptacle
-  ;; Effect     : robot holds b, gripper occupied,
+  ;; Effect     : robot at loc and holds b, gripper occupied,
   ;;              bowl leaves the table and its location
   ;; -----------------------------------------------------------------------
   (:action grasp
     :parameters (?r - robot ?b - bowl ?loc - location)
     :precondition
       (and
-        (robot-at     ?r  ?loc)   ; robot co-located with the bowl
         (bowl-at      ?b  ?loc)   ; bowl is reachable at this location
         (gripper-empty ?r)        ; gripper must be free
         (on-table     ?b)         ; bowl must still be unsorted on the table
@@ -89,6 +89,9 @@
       )
     :effect
       (and
+        (forall (?l - location)     ; the end-effector leaves its location ...
+          (when (robot-at ?r ?l) (not (robot-at ?r ?l))))
+        (robot-at         ?r  ?loc) ; ... and reaches the bowl
         (holding          ?r  ?b)   ; robot now holds the bowl
         (not (gripper-empty ?r))    ; gripper is occupied
         (not (on-table    ?b))      ; bowl leaves the table

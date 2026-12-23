@@ -6,6 +6,7 @@
   (:requirements
     :typing          ; allow typed objects
     :negative-preconditions  ; allow (not ...) in preconditions
+    :conditional-effects     ; allow (forall ...) / (when ...) in effects
   )
 
   ;; -----------------------------------------------------------------------
@@ -56,6 +57,12 @@
     ;; Encodes which container is the correct target for each item
     ;; (set in the problem file to represent the sorting rule)
     (assigned-to ?obj - item ?c - container)
+
+    ;; --- Sorting order ---
+    ;; Items are sorted in the demonstrated order: ?b follows ?a
+    (next ?a - item ?b - item)
+    ;; ?obj is the item to be sorted now
+    (turn ?obj - item)
   )
 
   ;; -----------------------------------------------------------------------
@@ -65,22 +72,25 @@
   ;; the gripper around the item.
   ;;
   ;; Parameters : robot r, item obj, location loc
-  ;; Pre        : robot is at loc, item is at loc, gripper is empty,
-  ;;              item is still on the table
-  ;; Effect     : robot is holding obj, gripper is no longer empty,
-  ;;              item is no longer on the table
+  ;; Pre        : item is at loc, gripper is empty, item is still on the
+  ;;              table, and it is the item's turn in the sorting order
+  ;; Effect     : robot is at loc and holding obj, gripper is no longer
+  ;;              empty, item is no longer on the table
   ;; -----------------------------------------------------------------------
   (:action grasp
     :parameters (?r - robot ?obj - item ?loc - location)
     :precondition
       (and
-        (robot-at    ?r  ?loc)   ; robot must be co-located with the item
         (item-at     ?obj ?loc)  ; item must be reachable at this location
         (gripper-empty ?r)       ; gripper must be free before grasping
         (on-table    ?obj)       ; item must still be unsorted on the table
+        (turn        ?obj)       ; items are sorted in the demonstrated order
       )
     :effect
       (and
+        (forall (?l - location)    ; the end-effector leaves its location ...
+          (when (robot-at ?r ?l) (not (robot-at ?r ?l))))
+        (robot-at      ?r  ?loc)   ; ... and reaches the item
         (holding       ?r  ?obj)   ; robot now holds the item
         (not (gripper-empty ?r))   ; gripper is occupied
         (not (on-table ?obj))      ; item leaves the table
@@ -127,7 +137,7 @@
   ;; Pre        : robot is at loc, container c is at loc,
   ;;              robot is holding obj, obj is assigned to c
   ;; Effect     : item is inside the container, gripper is empty,
-  ;;              robot is no longer holding the item
+  ;;              robot is no longer holding the item, next item's turn
   ;; -----------------------------------------------------------------------
   (:action drop
     :parameters (?r - robot ?obj - item ?c - container ?loc - location)
@@ -143,6 +153,9 @@
         (in-container  ?obj ?c)    ; item is now inside the container
         (gripper-empty ?r)         ; gripper is free again
         (not (holding  ?r  ?obj))  ; robot no longer holds the item
+        (not (turn     ?obj))
+        (forall (?n - item)        ; the next item in the order is due
+          (when (next ?obj ?n) (turn ?n)))
       )
   )
 

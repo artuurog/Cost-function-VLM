@@ -13,9 +13,9 @@ Code for the paper "Interaction-Aware Keyframes for Vision-Language Robot Task L
 3. `src/keyframes/interaction_prob.py`: interaction scores `S_i(t)` (Eqs. 12–14), smoothing and keyframe selection → `results/interaction_probability.txt`
 4. `src/keyframes/keyframes.py`: keyframe images → `results/keyframes/`
 5. `src/vlm/vlm_learning.py`: keyframes → PDDL domain, problem and plan, completing the templates in `pddl/templates/`
-6. `src/vlm/pddl_validator.py`: PDDL validation and repair
+6. `src/vlm/pddl_validator.py`: PDDL validation and VLM repair
 7. `src/vlm/vlm_plan_adapter.py`: adaptation of the problem and plan to the current workspace
-8. `src/perception/execution.py`: closed-loop execution with the eye-in-hand RealSense D435 (VLM grasp/placement points, depth, PCA yaw, visual servoing, plan regeneration)
+8. `src/perception/execution.py`: closed-loop execution with the eye-in-hand RealSense D435 (robot-frame perception output, adaptation checked by the PDDL validator, VLM grasp/placement points, depth, PCA yaw, visual servoing, plan regeneration)
 9. `src/bridge/pddl2rapid.py`: plan → ABB RAPID commands over TCP/IP
 
 Plan actions are the robot atomic skills `grasp`, `move`, `drop`, `orient`, `gripper_open` and `gripper_close`.

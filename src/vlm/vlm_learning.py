@@ -44,8 +44,6 @@ OBJECT_NAMES: List[str] = []
 # --- Planning behaviour -------------------------------------------------------
 ROBOT_SKILLSET: List[str] = ["grasp", "move", "drop", "orient", "gripper_open", "gripper_close"]
 
-LOCALIZE_POINTS: bool = True   # grasp / release localisation per keyframe
-
 # --- Generation settings ------------------------------------------------------
 MAX_NEW_TOKENS: int = 2048
 TEMPERATURE: float = 0.2
@@ -296,13 +294,20 @@ def _system_prompt() -> str:
 
 
 def _localization_prompt(keyframe: Keyframe) -> List[Message]:
-    """Stage 1 prompt: localize grasp and release points in one keyframe."""
+    """
+    Stage 1 prompt: for one keyframe, the manipulated object, the action
+    primitive and the target location, with the grasp point and the release
+    point at the target location (Sec. III-D, Fig. 2).
+    """
+    skills = ", ".join(ROBOT_SKILLSET)
     instruction = (
         f"This keyframe shows the hand interacting with the '{keyframe.object_text}'. "
-        "Point to (a) the grasp point — the pixel where the fingertips contact the "
-        "object — and (b) the release / target point — where the object is being "
-        "placed. Answer concisely as: grasp=(x,y); release=(x,y); plus a short note "
-        "on what action is happening."
+        "Answer concisely:\n"
+        "object: which object is being manipulated?\n"
+        f"action: which action primitive is being performed? One of: {skills}.\n"
+        "target: where is the object being placed?\n"
+        "grasp=(x,y): the pixel where the fingertips contact the object.\n"
+        "release=(x,y): the pixel of the release point at the target location."
     )
     return [
         {
@@ -355,13 +360,9 @@ def _planning_message(keyframes: List[Keyframe], templates: Dict[str, str]) -> M
 # ─────────────────────────────────────────────────────────────────────────────
 
 def localize_contact_points(backend: VLMBackend, keyframes: List[Keyframe]) -> None:
-    """Stage 1: fill keyframe.notes with grasp / release localisation per frame."""
+    """Stage 1: fill keyframe.notes with the per-keyframe interaction description."""
     for kf in keyframes:
-        try:
-            kf.notes = backend.chat(_localization_prompt(kf)).strip()
-        except Exception as exc:  # localisation is auxiliary; never abort the run
-            print(f"  [WARN] localisation failed for frame {kf.frame_idx}: {exc}")
-            kf.notes = ""
+        kf.notes = backend.chat(_localization_prompt(kf)).strip()
 
 
 def load_templates(templates_dir: str) -> Dict[str, str]:
@@ -441,9 +442,8 @@ def run() -> Dict[str, Path]:
     print(f"[INFO] Building VLM backend (mode='{INFERENCE_MODE}', model='{MODEL_NAME}') ...")
     backend = build_backend()
 
-    if LOCALIZE_POINTS:
-        print("[INFO] Stage 1 — localizing grasp / release points ...")
-        localize_contact_points(backend, keyframes)
+    print("[INFO] Stage 1 — object, action, target, grasp / release points ...")
+    localize_contact_points(backend, keyframes)
 
     print("[INFO] Stage 2 — completing the PDDL templates ...")
     output = generate_task_plan(backend, keyframes, load_templates(TEMPLATES_DIR))
